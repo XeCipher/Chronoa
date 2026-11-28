@@ -1,13 +1,20 @@
 // frontend/components/home/clocks/FullscreenClock.tsx
 "use client";
 
-import { useId } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { ClockFaceProps } from "./ClassicAndEditorialClocks";
 
 export type ClockTimeOfDay = "dawn" | "day" | "dusk" | "night";
 
 interface FullscreenClockProps extends ClockFaceProps {
   timeOfDay?: ClockTimeOfDay;
+  isCompact?: boolean;
+}
+
+interface CompactLayout {
+  digitsScale: number;
+  metaScale: number;
+  shiftY: number;
 }
 
 // Bespoke condensed geometric paths built on a 100x200 unit coordinate grid
@@ -53,111 +60,216 @@ const resolveTimeOfDay = (hour: number, override?: ClockTimeOfDay): ClockTimeOfD
   return "night";
 };
 
-export function FullscreenClock({ parts, showSeconds, use24Hour, timeOfDay }: FullscreenClockProps) {
+// Keep the digits tucked right above the timer widget while keeping the meta strip legible
+const computeCompactLayout = (
+  containerW: number,
+  containerH: number,
+  digitsH: number,
+  metaH: number,
+  isMobile: boolean
+): CompactLayout | null => {
+  if (containerW <= 0 || containerH <= 0 || digitsH <= 0) return null;
+
+  const reservedBottom = isMobile ? 244 : 264;
+  const topBreathing = isMobile ? 10 : 8;
+  const targetDigitsScale = isMobile ? 0.55 : 0.6;
+  const metaScale = isMobile ? 0.94 : 0.92;
+
+  const availableCompactH = Math.max(120, containerH - reservedBottom - topBreathing);
+  const maxDigitsScale = Math.max(0.22, (availableCompactH - metaH * metaScale) / digitsH);
+  const digitsScale = Math.min(targetDigitsScale, maxDigitsScale);
+
+  const groupNaturalH = digitsH + metaH;
+  const y0 = (containerH - groupNaturalH) / 2;
+  const minTopY = y0 + (1 - digitsScale) * digitsH;
+  const scaledGroupH = digitsScale * digitsH + metaScale * metaH;
+  const desiredTopY = Math.max(
+    topBreathing,
+    (topBreathing + (containerH - reservedBottom) - scaledGroupH) / 2
+  );
+  const shiftY = desiredTopY - minTopY;
+
+  return { digitsScale, metaScale, shiftY };
+};
+
+export function FullscreenClock({
+  parts,
+  showSeconds,
+  use24Hour,
+  timeOfDay,
+  isCompact = false,
+}: FullscreenClockProps) {
   const rawId = useId();
   const baseGradId = `chronoa-fs-grad-${rawId.replace(/:/g, "")}`;
   const gradPortraitId = `${baseGradId}-p`;
   const gradLandscapeId = `${baseGradId}-l`;
 
+  const containerRef = useRef<HTMLDivElement>(null);
+  const digitsRef = useRef<HTMLDivElement>(null);
+  const metaRef = useRef<HTMLDivElement>(null);
+  const [compactLayout, setCompactLayout] = useState<CompactLayout | null>(null);
+
+  useLayoutEffect(() => {
+    const containerEl = containerRef.current;
+    const digitsEl = digitsRef.current;
+    const metaEl = metaRef.current;
+    if (!containerEl || !digitsEl || !metaEl) return;
+
+    const updateLayout = () => {
+      const next = computeCompactLayout(
+        containerEl.clientWidth,
+        containerEl.clientHeight,
+        digitsEl.offsetHeight,
+        metaEl.offsetHeight,
+        window.innerWidth < 768
+      );
+      if (!next) return;
+
+      setCompactLayout((prev) => {
+        if (
+          prev &&
+          Math.abs(prev.digitsScale - next.digitsScale) < 0.002 &&
+          Math.abs(prev.metaScale - next.metaScale) < 0.002 &&
+          Math.abs(prev.shiftY - next.shiftY) < 0.5
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    updateLayout();
+
+    const observer = new ResizeObserver(updateLayout);
+    observer.observe(containerEl);
+    observer.observe(digitsEl);
+    observer.observe(metaEl);
+    return () => observer.disconnect();
+  }, []);
+
   const activeTod = resolveTimeOfDay(parts.rawHours, timeOfDay);
   const colonLit = !showSeconds || parts.rawSeconds % 2 === 0;
+  const compactReady = isCompact && compactLayout !== null;
 
   return (
     <div
+      ref={containerRef}
       data-tod={activeTod}
       aria-label={`${parts.hours}:${parts.minutes}${showSeconds ? `:${parts.seconds}` : ""}${
         use24Hour ? "" : ` ${parts.ampm}`
       }`}
       className="chronoa-fs-container w-full h-full flex flex-col items-center justify-center select-none pointer-events-none"
     >
-      <div className="relative flex-1 min-h-0 w-full flex items-center justify-center">
-        <svg
-          viewBox="-4 -4 224 434"
-          preserveAspectRatio="xMidYMid meet"
-          className="chronoa-fs-portrait w-full h-full overflow-visible"
-          style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
-          aria-hidden="true"
+      <div
+        className="flex flex-col items-center justify-center transition-transform duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform"
+        style={{
+          transform: compactReady
+            ? `translate3d(0, ${compactLayout.shiftY}px, 0)`
+            : "translate3d(0, 0, 0)",
+        }}
+      >
+        <div
+          ref={digitsRef}
+          className="relative flex items-center justify-center transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
+          style={{
+            transformOrigin: "bottom center",
+            transform: compactReady ? `scale(${compactLayout.digitsScale})` : "scale(1)",
+            opacity: isCompact ? 0.82 : 1,
+          }}
         >
-          <defs>
-            <linearGradient id={gradPortraitId} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="216" y2="426">
-              <stop offset="0%" style={{ stopColor: "var(--clk-fs-g1)" }} />
-              <stop offset="50%" style={{ stopColor: "var(--clk-fs-g2)" }} />
-              <stop offset="100%" style={{ stopColor: "var(--clk-fs-g3)" }} />
-            </linearGradient>
-          </defs>
-
-          <VectorDigit digit={parts.hours[0]} x={0} y={0} strokeId={gradPortraitId} />
-          <VectorDigit digit={parts.hours[1]} x={116} y={0} strokeId={gradPortraitId} />
-
-          <VectorDigit digit={parts.minutes[0]} x={0} y={226} strokeId={gradPortraitId} />
-          <VectorDigit digit={parts.minutes[1]} x={116} y={226} strokeId={gradPortraitId} />
-        </svg>
-
-        <svg
-          viewBox="-4 -4 484 208"
-          preserveAspectRatio="xMidYMid meet"
-          className="chronoa-fs-landscape w-full h-full overflow-visible"
-          style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
-          aria-hidden="true"
-        >
-          <defs>
-            <linearGradient id={gradLandscapeId} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="476" y2="200">
-              <stop offset="0%" style={{ stopColor: "var(--clk-fs-g1)" }} />
-              <stop offset="52%" style={{ stopColor: "var(--clk-fs-g2)" }} />
-              <stop offset="100%" style={{ stopColor: "var(--clk-fs-g3)" }} />
-            </linearGradient>
-          </defs>
-
-          <VectorDigit digit={parts.hours[0]} x={0} y={0} strokeId={gradLandscapeId} />
-          <VectorDigit digit={parts.hours[1]} x={114} y={0} strokeId={gradLandscapeId} />
-
-          <g
-            className="transition-opacity duration-500"
-            style={{ opacity: colonLit ? 0.92 : 0.36 }}
+          <svg
+            viewBox="-4 -4 224 434"
+            preserveAspectRatio="xMidYMid meet"
+            className="chronoa-fs-portrait chronoa-fs-digits-portrait overflow-visible"
+            style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
+            aria-hidden="true"
           >
-            <circle cx={238} cy={66} r={11} fill={`url(#${gradLandscapeId})`} />
-            <circle cx={238} cy={134} r={11} fill={`url(#${gradLandscapeId})`} />
-          </g>
+            <defs>
+              <linearGradient id={gradPortraitId} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="216" y2="426">
+                <stop offset="0%" style={{ stopColor: "var(--clk-fs-g1)" }} />
+                <stop offset="50%" style={{ stopColor: "var(--clk-fs-g2)" }} />
+                <stop offset="100%" style={{ stopColor: "var(--clk-fs-g3)" }} />
+              </linearGradient>
+            </defs>
 
-          <VectorDigit digit={parts.minutes[0]} x={262} y={0} strokeId={gradLandscapeId} />
-          <VectorDigit digit={parts.minutes[1]} x={376} y={0} strokeId={gradLandscapeId} />
-        </svg>
-      </div>
+            <VectorDigit digit={parts.hours[0]} x={0} y={0} strokeId={gradPortraitId} />
+            <VectorDigit digit={parts.hours[1]} x={116} y={0} strokeId={gradPortraitId} />
 
-      {/* Minimal date and optional seconds strip */}
-      <div className="chronoa-fs-meta shrink-0 flex items-center justify-center gap-2.5 sm:gap-3 pt-2 md:pt-3 font-sans font-bold uppercase whitespace-nowrap opacity-85">
-        <span style={{ color: "var(--clk-ink-soft)" }}>
-          <span className="sm:hidden">{parts.weekdayShort}</span>
-          <span className="hidden sm:inline">{parts.weekdayLong}</span>
-          {" · "}
-          {parts.monthShort} {parts.dayNum}
-        </span>
+            <VectorDigit digit={parts.minutes[0]} x={0} y={226} strokeId={gradPortraitId} />
+            <VectorDigit digit={parts.minutes[1]} x={116} y={226} strokeId={gradPortraitId} />
+          </svg>
 
-        {showSeconds && (
-          <>
-            <span className="opacity-40" style={{ color: "var(--clk-muted)" }}>
-              •
-            </span>
-            <span
-              className="tabular-nums"
-              style={{
-                fontFamily: "var(--font-jetbrains-mono), monospace",
-                color: "var(--clk-accent)",
-              }}
+          <svg
+            viewBox="-4 -4 484 208"
+            preserveAspectRatio="xMidYMid meet"
+            className="chronoa-fs-landscape chronoa-fs-digits-landscape overflow-visible"
+            style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id={gradLandscapeId} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="476" y2="200">
+                <stop offset="0%" style={{ stopColor: "var(--clk-fs-g1)" }} />
+                <stop offset="52%" style={{ stopColor: "var(--clk-fs-g2)" }} />
+                <stop offset="100%" style={{ stopColor: "var(--clk-fs-g3)" }} />
+              </linearGradient>
+            </defs>
+
+            <VectorDigit digit={parts.hours[0]} x={0} y={0} strokeId={gradLandscapeId} />
+            <VectorDigit digit={parts.hours[1]} x={114} y={0} strokeId={gradLandscapeId} />
+
+            <g
+              className="transition-opacity duration-500"
+              style={{ opacity: colonLit ? 0.92 : 0.36 }}
             >
-              :{parts.seconds}
-            </span>
-          </>
-        )}
+              <circle cx={238} cy={66} r={11} fill={`url(#${gradLandscapeId})`} />
+              <circle cx={238} cy={134} r={11} fill={`url(#${gradLandscapeId})`} />
+            </g>
 
-        {!use24Hour && (
-          <>
-            <span className="opacity-40" style={{ color: "var(--clk-muted)" }}>
-              •
-            </span>
-            <span style={{ color: "var(--clk-accent)" }}>{parts.ampm}</span>
-          </>
-        )}
+            <VectorDigit digit={parts.minutes[0]} x={262} y={0} strokeId={gradLandscapeId} />
+            <VectorDigit digit={parts.minutes[1]} x={376} y={0} strokeId={gradLandscapeId} />
+          </svg>
+        </div>
+
+        {/* Minimal date and optional seconds strip */}
+        <div
+          ref={metaRef}
+          className="chronoa-fs-meta shrink-0 flex items-center justify-center gap-2 sm:gap-3 pt-3 md:pt-3.5 font-sans font-bold uppercase whitespace-nowrap transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
+          style={{
+            transformOrigin: "top center",
+            transform: compactReady ? `scale(${compactLayout.metaScale})` : "scale(1)",
+            opacity: isCompact ? 0.94 : 0.88,
+          }}
+        >
+          <span style={{ color: "var(--clk-ink-soft)" }}>
+            {parts.weekdayShort} · {parts.monthShort} {parts.dayNum}
+          </span>
+
+          {showSeconds && (
+            <>
+              <span className="opacity-40" style={{ color: "var(--clk-muted)" }}>
+                •
+              </span>
+              <span
+                className="tabular-nums"
+                style={{
+                  fontFamily: "var(--font-jetbrains-mono), monospace",
+                  color: "var(--clk-accent)",
+                }}
+              >
+                :{parts.seconds}
+              </span>
+            </>
+          )}
+
+          {!use24Hour && (
+            <>
+              <span className="opacity-40" style={{ color: "var(--clk-muted)" }}>
+                •
+              </span>
+              <span style={{ color: "var(--clk-accent)" }}>{parts.ampm}</span>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

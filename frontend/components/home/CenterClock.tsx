@@ -23,6 +23,7 @@ interface CenterClockProps {
   use24Hour?: boolean;
   forceTheme?: "light" | "dark";
   timeOfDay?: ClockTimeOfDay;
+  isCompact?: boolean;
 }
 
 export default function CenterClock({
@@ -31,6 +32,7 @@ export default function CenterClock({
   use24Hour,
   forceTheme,
   timeOfDay,
+  isCompact = false,
 }: CenterClockProps = {}) {
   const [time, setTime] = useState<Date | null>(() =>
     typeof window !== "undefined" && useUiStore.getState().hasDashboardMounted
@@ -86,7 +88,7 @@ export default function CenterClock({
       case "dotmatrix":
         return <DotMatrixClock {...faceProps} />;
       case "fullscreen":
-        return <FullscreenClock {...faceProps} timeOfDay={timeOfDay} />;
+        return <FullscreenClock {...faceProps} timeOfDay={timeOfDay} isCompact={isCompact} />;
       case "editorial":
       default:
         return <EditorialClock {...faceProps} />;

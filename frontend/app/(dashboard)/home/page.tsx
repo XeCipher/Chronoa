@@ -127,17 +127,13 @@ export default function HomePage() {
       <div
         className={`relative z-10 transition-all duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity] ${
           isFullscreenClock
-            ? `w-full h-full flex items-center justify-center px-2.5 pt-2 pb-11 md:px-6 md:pt-5 md:pb-12 ${
-                showWidget
-                  ? "max-md:-translate-y-[126px] max-md:scale-[0.58] md:-translate-y-[140px] md:scale-[0.60] opacity-80"
-                  : "translate-y-0 scale-100 opacity-100"
-              }`
+            ? "w-full h-full flex items-center justify-center px-2.5 pt-2 pb-11 md:px-6 md:pt-5 md:pb-12"
             : showWidget
             ? "max-md:-translate-y-[13vh] max-md:scale-[0.82] md:-translate-y-[16vh] md:scale-90 opacity-80"
             : "max-md:-translate-y-[6vh] md:-translate-y-[4vh] scale-100 opacity-100"
         }`}
       >
-        <CenterClock />
+        <CenterClock isCompact={showWidget} />
       </div>
 
       <div
