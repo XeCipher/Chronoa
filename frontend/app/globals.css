@@ -379,7 +379,7 @@ h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 500; }
 }
 
 .chronoa-fs-meta {
-  font-size: clamp(11.5px, 1.55cqh, 14px);
+  font-size: clamp(11px, 1.5cqh, 13.5px);
   letter-spacing: clamp(0.22em, 0.35cqw, 0.36em);
 }
 
@@ -391,25 +391,11 @@ h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 500; }
   display: block;
 }
 
-.chronoa-fs-digits-portrait {
-  width: min(100cqw, calc((100cqh - var(--fs-meta-reserve, 54px)) * 0.516129));
-  height: min(calc(100cqh - var(--fs-meta-reserve, 54px)), calc(100cqw * 1.9375));
-}
-
-.chronoa-fs-digits-landscape {
-  width: min(100cqw, calc((100cqh - var(--fs-meta-reserve, 54px)) * 2.326923));
-  height: min(calc(100cqh - var(--fs-meta-reserve, 54px)), calc(100cqw * 0.429752));
-}
-
 @container chronoa-fs (max-height: 290px) {
-  .chronoa-fs-digits-portrait,
-  .chronoa-fs-digits-landscape {
-    --fs-meta-reserve: 24px;
-  }
-
   .chronoa-fs-meta {
     font-size: 9px;
-    letter-spacing: 0.22em;
+    letter-spacing: 0.24em;
+    padding-top: 2px;
   }
 }
 

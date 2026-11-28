@@ -11,16 +11,11 @@ interface FullscreenClockProps extends ClockFaceProps {
   isCompact?: boolean;
 }
 
-interface PlacementMetrics {
+interface CompactMetrics {
   digitsScale: number;
   metaScale: number;
   digitsY: number;
   metaY: number;
-}
-
-interface FullscreenLayouts {
-  normal: PlacementMetrics;
-  compact: PlacementMetrics;
 }
 
 // Bespoke condensed geometric paths built on a 100x200 unit coordinate grid
@@ -66,99 +61,49 @@ const resolveTimeOfDay = (hour: number, override?: ClockTimeOfDay): ClockTimeOfD
   return "night";
 };
 
-const metricsMatch = (a: PlacementMetrics, b: PlacementMetrics) =>
-  Math.abs(a.digitsScale - b.digitsScale) < 0.002 &&
-  Math.abs(a.metaScale - b.metaScale) < 0.002 &&
-  Math.abs(a.digitsY - b.digitsY) < 0.5 &&
-  Math.abs(a.metaY - b.metaY) < 0.5;
-
-// Anchor the single-line strip in the lower visual sweet spot in both normal and timer-open modes
-const computeFullscreenLayouts = (
+// Position the compact clock above the stopwatch/timer drawer without shrinking the bottom strip
+const computeCompactMetrics = (
   containerW: number,
   containerH: number,
-  digitsH: number,
+  digitsContainerH: number,
   metaH: number,
   isMobile: boolean
-): FullscreenLayouts | null => {
-  if (containerW <= 0 || containerH <= 0 || digitsH <= 0 || metaH <= 0) return null;
+): CompactMetrics | null => {
+  if (containerW <= 0 || containerH <= 0 || digitsContainerH <= 0 || metaH <= 0) return null;
 
-  // Keep compact Settings preview tightly centered
-  if (containerH <= 290) {
-    const preview: PlacementMetrics = {
-      digitsScale: 1,
-      metaScale: 1,
-      digitsY: -2,
-      metaY: 4,
-    };
-    return { normal: preview, compact: preview };
-  }
+  const isPortrait = containerH > containerW;
+  const aspect = isPortrait ? 224 / 434 : 484 / 208;
+  const paintedSvgH = Math.min(digitsContainerH, containerW / aspect);
 
-  const natDigitsTop = (containerH - (digitsH + metaH)) / 2;
-  const natDigitsCenter = natDigitsTop + digitsH / 2;
-  const natMetaCenter = natDigitsTop + digitsH + metaH / 2;
+  const natDigitsCenter = digitsContainerH / 2;
+  const natMetaCenter = digitsContainerH + metaH / 2;
 
-  // Normal fullscreen state: balanced between the digits and the bottom hover/tap indicator
-  const normalTopPad = isMobile ? 4 : 8;
-  const normalMinGap = isMobile ? 16 : 28;
-  const normalMaxGap = isMobile ? 32 : 56;
-  const normalBottomPad = isMobile ? 14 : 30;
-
-  let normalMetaBottom = containerH - normalBottomPad;
-  let normalMetaTop = normalMetaBottom - metaH;
-
-  const normalAvailDigitsH = Math.max(80, normalMetaTop - normalMinGap - normalTopPad);
-  let normalDigitsTop = normalTopPad + Math.max(0, (normalAvailDigitsH - digitsH) / 2);
-  let normalDigitsBottom = normalDigitsTop + digitsH;
-
-  const normalGap = normalMetaTop - normalDigitsBottom;
-  if (normalGap > normalMaxGap) {
-    const excess = normalGap - normalMaxGap;
-    const shiftDown = excess / 2;
-    normalDigitsTop += shiftDown;
-    normalDigitsBottom += shiftDown;
-    normalMetaTop -= excess - shiftDown;
-    normalMetaBottom -= excess - shiftDown;
-  }
-
-  const normal: PlacementMetrics = {
-    digitsScale: 1,
-    metaScale: 1,
-    digitsY: normalDigitsTop + digitsH / 2 - natDigitsCenter,
-    metaY: normalMetaTop + metaH / 2 - natMetaCenter,
-  };
-
-  // Compact state (timer/stopwatch widget open): strip rests cleanly just above the widget tabs
-  const compactTopPad = 8;
-  const compactMinGap = isMobile ? 16 : 22;
-  const compactMaxGap = isMobile ? 32 : 48;
-  const reservedBottom = isMobile ? 236 : 262;
+  const topPad = isMobile ? 8 : 10;
+  const minGap = isMobile ? 12 : 16;
+  // Reserve space for ProductivityWidgets (240px above container bottom on desktop, 220px on mobile) plus breathing room
+  const reservedBottom = isMobile ? 240 : 266;
   const metaScale = isMobile ? 0.94 : 0.92;
   const scaledMetaH = metaH * metaScale;
 
-  const compactMetaBottom = Math.max(
-    compactTopPad + 100 + compactMinGap + scaledMetaH,
+  const targetMetaBottom = Math.max(
+    topPad + 100 + minGap + scaledMetaH,
     containerH - reservedBottom
   );
-  const compactMetaTop = compactMetaBottom - scaledMetaH;
+  const targetMetaTop = targetMetaBottom - scaledMetaH;
 
-  const compactAvailDigitsH = Math.max(100, compactMetaTop - compactMinGap - compactTopPad);
-  const targetDigitsScale = isMobile ? 0.56 : 0.62;
-  const digitsScale = Math.min(targetDigitsScale, Math.max(0.22, compactAvailDigitsH / digitsH));
-  const scaledDigitsH = digitsH * digitsScale;
+  const availForDigits = Math.max(100, targetMetaTop - minGap - topPad);
+  const targetDigitsScale = isMobile ? 0.56 : 0.6;
+  const digitsScale = Math.min(targetDigitsScale, Math.max(0.22, availForDigits / paintedSvgH));
 
-  let compactDigitsTop = compactTopPad + Math.max(0, (compactAvailDigitsH - scaledDigitsH) / 2);
-  if (compactMetaTop - (compactDigitsTop + scaledDigitsH) > compactMaxGap) {
-    compactDigitsTop = compactMetaTop - compactMaxGap - scaledDigitsH;
-  }
+  const targetDigitsCenter = (topPad + (targetMetaTop - minGap)) / 2;
+  const targetMetaCenter = targetMetaBottom - scaledMetaH / 2;
 
-  const compact: PlacementMetrics = {
+  return {
     digitsScale,
     metaScale,
-    digitsY: compactDigitsTop + scaledDigitsH / 2 - natDigitsCenter,
-    metaY: compactMetaTop + scaledMetaH / 2 - natMetaCenter,
+    digitsY: targetDigitsCenter - natDigitsCenter,
+    metaY: targetMetaCenter - natMetaCenter,
   };
-
-  return { normal, compact };
 };
 
 export function FullscreenClock({
@@ -176,7 +121,7 @@ export function FullscreenClock({
   const containerRef = useRef<HTMLDivElement>(null);
   const digitsRef = useRef<HTMLDivElement>(null);
   const metaRef = useRef<HTMLDivElement>(null);
-  const [layouts, setLayouts] = useState<FullscreenLayouts | null>(null);
+  const [compactMetrics, setCompactMetrics] = useState<CompactMetrics | null>(null);
 
   useLayoutEffect(() => {
     const containerEl = containerRef.current;
@@ -184,8 +129,8 @@ export function FullscreenClock({
     const metaEl = metaRef.current;
     if (!containerEl || !digitsEl || !metaEl) return;
 
-    const updateLayouts = () => {
-      const next = computeFullscreenLayouts(
+    const updateMetrics = () => {
+      const next = computeCompactMetrics(
         containerEl.clientWidth,
         containerEl.clientHeight,
         digitsEl.offsetHeight,
@@ -194,17 +139,23 @@ export function FullscreenClock({
       );
       if (!next) return;
 
-      setLayouts((prev) => {
-        if (prev && metricsMatch(prev.normal, next.normal) && metricsMatch(prev.compact, next.compact)) {
+      setCompactMetrics((prev) => {
+        if (
+          prev &&
+          Math.abs(prev.digitsScale - next.digitsScale) < 0.002 &&
+          Math.abs(prev.metaScale - next.metaScale) < 0.002 &&
+          Math.abs(prev.digitsY - next.digitsY) < 0.5 &&
+          Math.abs(prev.metaY - next.metaY) < 0.5
+        ) {
           return prev;
         }
         return next;
       });
     };
 
-    updateLayouts();
+    updateMetrics();
 
-    const observer = new ResizeObserver(updateLayouts);
+    const observer = new ResizeObserver(updateMetrics);
     observer.observe(containerEl);
     observer.observe(digitsEl);
     observer.observe(metaEl);
@@ -213,7 +164,7 @@ export function FullscreenClock({
 
   const activeTod = resolveTimeOfDay(parts.rawHours, timeOfDay);
   const colonLit = !showSeconds || parts.rawSeconds % 2 === 0;
-  const activeMetrics = layouts ? (isCompact ? layouts.compact : layouts.normal) : null;
+  const compactReady = isCompact && compactMetrics !== null;
 
   return (
     <div
@@ -226,19 +177,19 @@ export function FullscreenClock({
     >
       <div
         ref={digitsRef}
-        className="relative flex items-center justify-center transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
+        className="relative flex-1 min-h-0 w-full flex items-center justify-center transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
         style={{
           transformOrigin: "center center",
-          transform: activeMetrics
-            ? `translate3d(0, ${activeMetrics.digitsY}px, 0) scale(${activeMetrics.digitsScale})`
+          transform: compactReady
+            ? `translate3d(0, ${compactMetrics.digitsY}px, 0) scale(${compactMetrics.digitsScale})`
             : "translate3d(0, 0, 0) scale(1)",
-          opacity: isCompact ? 0.82 : 1,
+          opacity: isCompact ? 0.8 : 1,
         }}
       >
         <svg
           viewBox="-4 -4 224 434"
           preserveAspectRatio="xMidYMid meet"
-          className="chronoa-fs-portrait chronoa-fs-digits-portrait overflow-visible"
+          className="chronoa-fs-portrait w-full h-full overflow-visible"
           style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
           aria-hidden="true"
         >
@@ -260,7 +211,7 @@ export function FullscreenClock({
         <svg
           viewBox="-4 -4 484 208"
           preserveAspectRatio="xMidYMid meet"
-          className="chronoa-fs-landscape chronoa-fs-digits-landscape overflow-visible"
+          className="chronoa-fs-landscape w-full h-full overflow-visible"
           style={{ filter: "drop-shadow(0 12px 30px var(--clk-fs-glow))" }}
           aria-hidden="true"
         >
@@ -291,13 +242,13 @@ export function FullscreenClock({
       {/* Minimal date and optional seconds strip */}
       <div
         ref={metaRef}
-        className="chronoa-fs-meta shrink-0 flex items-center justify-center gap-2 sm:gap-3 font-sans font-bold uppercase whitespace-nowrap transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
+        className="chronoa-fs-meta shrink-0 flex items-center justify-center gap-2.5 sm:gap-3 pt-2 md:pt-3 font-sans font-bold uppercase whitespace-nowrap transition-[transform,opacity] duration-[800ms] md:duration-[1000ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[transform,opacity]"
         style={{
           transformOrigin: "center center",
-          transform: activeMetrics
-            ? `translate3d(0, ${activeMetrics.metaY}px, 0) scale(${activeMetrics.metaScale})`
+          transform: compactReady
+            ? `translate3d(0, ${compactMetrics.metaY}px, 0) scale(${compactMetrics.metaScale})`
             : "translate3d(0, 0, 0) scale(1)",
-          opacity: isCompact ? 0.94 : 0.88,
+          opacity: isCompact ? 0.94 : 0.85,
         }}
       >
         <span style={{ color: "var(--clk-ink-soft)" }}>
