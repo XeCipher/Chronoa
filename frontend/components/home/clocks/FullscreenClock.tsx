@@ -61,12 +61,13 @@ const resolveTimeOfDay = (hour: number, override?: ClockTimeOfDay): ClockTimeOfD
   return "night";
 };
 
-// Position the compact clock above the stopwatch/timer drawer without shrinking the bottom strip
+// Keep digits and metadata paired proportionally as a single unit centered above the widget drawer
 const computeCompactMetrics = (
   containerW: number,
   containerH: number,
   digitsContainerH: number,
   metaH: number,
+  metaPaddingTop: number,
   isMobile: boolean
 ): CompactMetrics | null => {
   if (containerW <= 0 || containerH <= 0 || digitsContainerH <= 0 || metaH <= 0) return null;
@@ -78,25 +79,36 @@ const computeCompactMetrics = (
   const natDigitsCenter = digitsContainerH / 2;
   const natMetaCenter = digitsContainerH + metaH / 2;
 
-  const topPad = isMobile ? 8 : 10;
-  const minGap = isMobile ? 12 : 16;
-  // Reserve space for ProductivityWidgets (240px above container bottom on desktop, 220px on mobile) plus breathing room
-  const reservedBottom = isMobile ? 240 : 266;
   const metaScale = isMobile ? 0.94 : 0.92;
-  const scaledMetaH = metaH * metaScale;
+  const scaledMetaPt = metaPaddingTop * metaScale;
+  const scaledMetaTextH = Math.max(12, (metaH - metaPaddingTop) * metaScale);
 
-  const targetMetaBottom = Math.max(
-    topPad + 100 + minGap + scaledMetaH,
-    containerH - reservedBottom
-  );
-  const targetMetaTop = targetMetaBottom - scaledMetaH;
+  // ProductivityWidgets top sits ~240px above container bottom on desktop, ~220px on mobile
+  const widgetTopInContainer = containerH - (isMobile ? 220 : 240);
+  const bottomClearance = isMobile ? 26 : 36;
+  const topPad = isMobile ? 8 : 10;
+  const zoneBottom = Math.max(topPad + 140, widgetTopInContainer - bottomClearance);
+  const zoneHeight = zoneBottom - topPad;
 
-  const availForDigits = Math.max(100, targetMetaTop - minGap - topPad);
   const targetDigitsScale = isMobile ? 0.56 : 0.6;
-  const digitsScale = Math.min(targetDigitsScale, Math.max(0.22, availForDigits / paintedSvgH));
+  const gapRatio = 0.045;
+  const maxFitScale =
+    (zoneHeight - scaledMetaTextH - (isMobile ? 8 : 10)) / (paintedSvgH * (1 + gapRatio));
+  const digitsScale = Math.min(targetDigitsScale, Math.max(0.22, maxFitScale));
 
-  const targetDigitsCenter = (topPad + (targetMetaTop - minGap)) / 2;
-  const targetMetaCenter = targetMetaBottom - scaledMetaH / 2;
+  const scaledSvgH = paintedSvgH * digitsScale;
+  const compactGap = Math.round(
+    Math.min(isMobile ? 18 : 24, Math.max(isMobile ? 8 : 10, scaledSvgH * gapRatio))
+  );
+
+  // Center {scaledDigits + proportional gap + metaText} together in the upper area above the widget
+  const unitHeight = scaledSvgH + compactGap + scaledMetaTextH;
+  const unitTop = topPad + Math.max(0, (zoneHeight - unitHeight) / 2);
+
+  const targetDigitsCenter = unitTop + scaledSvgH / 2;
+  const targetMetaTextTop = unitTop + scaledSvgH + compactGap;
+  const targetMetaElTop = targetMetaTextTop - scaledMetaPt;
+  const targetMetaCenter = targetMetaElTop + (metaH * metaScale) / 2;
 
   return {
     digitsScale,
@@ -130,11 +142,13 @@ export function FullscreenClock({
     if (!containerEl || !digitsEl || !metaEl) return;
 
     const updateMetrics = () => {
+      const metaPaddingTop = parseFloat(window.getComputedStyle(metaEl).paddingTop) || 0;
       const next = computeCompactMetrics(
         containerEl.clientWidth,
         containerEl.clientHeight,
         digitsEl.offsetHeight,
         metaEl.offsetHeight,
+        metaPaddingTop,
         window.innerWidth < 768
       );
       if (!next) return;
