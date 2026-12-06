@@ -1319,13 +1319,12 @@ export default function NotesPage() {
   };
 
   const formatDateLabel = (dateStr: string) => {
-    const date = new Date(dateStr);
-    const parts = dateStr.split("-");
-    if (parts.length === 3) {
-      const obj = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
-      return obj.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    if (!dateStr) return "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const [y, m, d] = dateStr.split("-").map(Number);
+      return new Date(y, m - 1, d).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
     }
-    return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    return new Date(dateStr).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
   };
 
   // Precompute plain text snippets once per data change to keep list transitions fast
@@ -1554,6 +1553,7 @@ export default function NotesPage() {
                 }}
                 onBlur={updateNoteTitle}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     updateNoteTitle();

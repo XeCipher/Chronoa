@@ -13,10 +13,12 @@ import {
   isSameDay,
   isToday,
   startOfDay,
+  endOfDay,
   addDays,
   differenceInCalendarDays,
 } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
+import { getAllDayDateRange, getEventLocalDayRange } from "@/lib/calendarTime";
 import { MapPin, Video } from "lucide-react";
 
 interface Props {
@@ -32,20 +34,6 @@ interface Props {
 }
 
 const formatEventTime = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : format(d, "h:mm a"));
-
-const getVisualEnd = (start: Date, end: Date, isAllDay: boolean) => {
-  if (
-    !isAllDay &&
-    end > start &&
-    end.getHours() === 0 &&
-    end.getMinutes() === 0 &&
-    end.getSeconds() === 0 &&
-    end.getMilliseconds() === 0
-  ) {
-    return new Date(end.getTime() - 1);
-  }
-  return end;
-};
 
 const DOT_COLORS: Record<string, string> = {
   amber: "bg-[#c2956e] dark:bg-[#b0855f]",
@@ -145,13 +133,14 @@ export default function MonthView({
     const dStr = format(date, "yyyy-MM-dd");
     return events
       .filter((e) => {
-        const start = new Date(e.start_time);
-        const visualEnd = getVisualEnd(start, new Date(e.end_time), e.is_all_day);
-        const startStr = format(start, "yyyy-MM-dd");
-        const endStr = format(visualEnd, "yyyy-MM-dd");
+        const { startStr, endStr } = getEventLocalDayRange(e);
         return dStr >= startStr && dStr <= endStr;
       })
-      .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+      .sort((a, b) => {
+        const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
+        const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
+        return aStart - bStart;
+      });
   };
 
   const selectedDayEvents = getEventsForDay(selectedDate);
@@ -164,7 +153,11 @@ export default function MonthView({
         const container = rightPanelScrollRef.current;
         const now = new Date();
 
-        const firstFutureIndex = selectedDayEvents.findIndex((e) => new Date(e.end_time) > now);
+        const firstFutureIndex = selectedDayEvents.findIndex((e) => {
+          const { endDay } = getEventLocalDayRange(e);
+          const evEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
+          return evEnd > now;
+        });
 
         if (firstFutureIndex !== -1) {
           const eventNodes = container.querySelectorAll(".month-event-card");
@@ -243,15 +236,26 @@ export default function MonthView({
                     const ev = events.find((x) => x.id === eventId);
                     if (!ev || ev.is_readonly) return;
 
-                    const sourceDate = sourceDayStr
-                      ? new Date(`${sourceDayStr}T00:00:00`)
-                      : startOfDay(new Date(ev.start_time));
-                    const dayDiff = differenceInCalendarDays(startOfDay(day), startOfDay(sourceDate));
-                    if (dayDiff === 0) return;
+                    if (ev.is_all_day) {
+                      const { startDay, endDay } = getAllDayDateRange(ev.start_time, ev.end_time);
+                      const sourceDate = sourceDayStr ? new Date(`${sourceDayStr}T00:00:00`) : startDay;
+                      const dayDiff = differenceInCalendarDays(startOfDay(day), startOfDay(sourceDate));
+                      if (dayDiff === 0) return;
 
-                    const newStart = addDays(new Date(ev.start_time), dayDiff);
-                    const newEnd = addDays(new Date(ev.end_time), dayDiff);
-                    onEventMove(ev, newStart, newEnd, ev.is_all_day);
+                      const newStart = startOfDay(addDays(startDay, dayDiff));
+                      const newEnd = endOfDay(addDays(endDay, dayDiff));
+                      onEventMove(ev, newStart, newEnd, true);
+                    } else {
+                      const sourceDate = sourceDayStr
+                        ? new Date(`${sourceDayStr}T00:00:00`)
+                        : startOfDay(new Date(ev.start_time));
+                      const dayDiff = differenceInCalendarDays(startOfDay(day), startOfDay(sourceDate));
+                      if (dayDiff === 0) return;
+
+                      const newStart = addDays(new Date(ev.start_time), dayDiff);
+                      const newEnd = addDays(new Date(ev.end_time), dayDiff);
+                      onEventMove(ev, newStart, newEnd, false);
+                    }
                   }}
                   className={`bg-white dark:bg-[#1a1a1a] p-1 md:p-2 flex flex-col gap-1 transition-colors cursor-pointer hover:bg-[#fdfbf7] dark:hover:bg-[#222] relative ${
                     i === days.length - 7 || i === days.length - 1 ? "overflow-visible" : "overflow-hidden"
@@ -300,10 +304,10 @@ export default function MonthView({
 
                   <div className="hidden lg:flex flex-col gap-1 flex-1 min-h-0 overflow-hidden relative z-10">
                     {visibleEvents.map((event) => {
-                      const start = new Date(event.start_time);
-                      const visualEnd = getVisualEnd(start, new Date(event.end_time), event.is_all_day);
-                      const isStart = format(start, "yyyy-MM-dd") === format(day, "yyyy-MM-dd");
-                      const isEnd = format(visualEnd, "yyyy-MM-dd") === format(day, "yyyy-MM-dd");
+                      const { startStr, endStr } = getEventLocalDayRange(event);
+                      const dayStr = format(day, "yyyy-MM-dd");
+                      const isStart = startStr === dayStr;
+                      const isEnd = endStr === dayStr;
                       const colorClasses = eventColors[event.color] || eventColors["amber"];
 
                       const durationMins =
@@ -319,7 +323,7 @@ export default function MonthView({
                             if (!canDrag) return;
                             e.stopPropagation();
                             e.dataTransfer.setData("text/plain", event.id);
-                            e.dataTransfer.setData("sourceDay", format(day, "yyyy-MM-dd"));
+                            e.dataTransfer.setData("sourceDay", dayStr);
                           }}
                           className={`px-1.5 py-0.5 text-[10px] leading-[14px] font-semibold flex items-center border border-transparent shadow-sm shrink-0 ${
                             canDrag ? "cursor-grab active:cursor-grabbing" : ""
@@ -400,9 +404,11 @@ export default function MonthView({
           {selectedDayEvents.length > 0 ? (
             selectedDayEvents.map((e) => {
               const now = new Date();
-              const isPast = isToday(selectedDate) && new Date(e.end_time) < now;
-              const isHappeningNow =
-                isToday(selectedDate) && new Date(e.start_time) <= now && new Date(e.end_time) >= now;
+              const { startDay, endDay } = getEventLocalDayRange(e);
+              const evStart = e.is_all_day ? startDay : new Date(e.start_time);
+              const evEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
+              const isPast = isToday(selectedDate) && evEnd < now;
+              const isHappeningNow = isToday(selectedDate) && evStart <= now && evEnd >= now;
 
               const activeBorder = isHappeningNow
                 ? "ring-1 ring-offset-1 ring-offset-transparent ring-[#c2956e] dark:ring-[#b0855f]"

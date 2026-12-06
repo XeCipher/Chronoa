@@ -4,7 +4,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "@/lib/supabase";
 import { CalendarEvent } from "@/types/app.types";
-import { format, isSameDay, addYears, addDays, addWeeks, addMonths } from "date-fns";
+import { format, isSameDay, addYears, addDays, addWeeks, addMonths, endOfDay } from "date-fns";
+import { getEventLocalDayRange, getVisualEventEnd } from "@/lib/calendarTime";
 import { Calendar as CalendarIcon, ChevronDown, ChevronUp, Video } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 import EventModal from "./EventModal";
@@ -26,20 +27,6 @@ interface Props {
 }
 
 const formatTimeStr = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : format(d, "h:mm a"));
-
-const getVisualEnd = (start: Date, end: Date, isAllDay: boolean) => {
-  if (
-    !isAllDay &&
-    end > start &&
-    end.getHours() === 0 &&
-    end.getMinutes() === 0 &&
-    end.getSeconds() === 0 &&
-    end.getMilliseconds() === 0
-  ) {
-    return new Date(end.getTime() - 1);
-  }
-  return end;
-};
 
 const escapeRegExp = (string: string) => string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -93,24 +80,37 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     start.setHours(0, 0, 0, 0);
     const end = new Date(today);
     end.setHours(23, 59, 59, 999);
+    const todayStr = format(today, "yyyy-MM-dd");
+
+    // Pad DB bounds so all-day events created in other timezones are fetched and normalized locally
+    const queryStart = new Date(start.getTime() - 14 * 60 * 60 * 1000);
+    const queryEnd = new Date(end.getTime() + 14 * 60 * 60 * 1000);
 
     const filterForToday = (list: CalendarEvent[]) =>
       list
         .filter((e) => !e.source_id || !inactiveSourceIds.includes(e.source_id))
         .filter((e) => {
+          if (e.is_all_day) {
+            const { startStr, endStr } = getEventLocalDayRange(e);
+            return todayStr >= startStr && todayStr <= endStr;
+          }
           const evStart = new Date(e.start_time);
-          const evVisualEnd = getVisualEnd(evStart, new Date(e.end_time), e.is_all_day);
-          return isSameDay(evStart, new Date()) || (evStart <= end && evVisualEnd >= start);
+          const evVisualEnd = getVisualEventEnd(evStart, new Date(e.end_time), e.is_all_day);
+          return isSameDay(evStart, today) || (evStart <= end && evVisualEnd >= start);
         })
-        .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+        .sort((a, b) => {
+          const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
+          const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
+          return aStart - bStart;
+        });
 
     syncExternalCalendars(user.id).then(() => {
       supabase
         .from("calendar_events")
         .select("*")
         .eq("user_id", user.id)
-        .gte("end_time", start.toISOString())
-        .lte("start_time", end.toISOString())
+        .gte("end_time", queryStart.toISOString())
+        .lte("start_time", queryEnd.toISOString())
         .then(({ data }) => {
           if (data) {
             updateTodayEventsIfChanged(filterForToday(data as CalendarEvent[]));
@@ -122,8 +122,8 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
       .from("calendar_events")
       .select("*")
       .eq("user_id", user.id)
-      .gte("end_time", start.toISOString())
-      .lte("start_time", end.toISOString());
+      .gte("end_time", queryStart.toISOString())
+      .lte("start_time", queryEnd.toISOString());
 
     if (data) {
       updateTodayEventsIfChanged(filterForToday(data as CalendarEvent[]));
@@ -187,7 +187,11 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
         const container = scrollRef.current;
         const now = new Date();
 
-        const firstFutureIndex = filteredEvents.findIndex((e) => new Date(e.start_time) > now);
+        const firstFutureIndex = filteredEvents.findIndex((e) => {
+          const { startDay } = getEventLocalDayRange(e);
+          const evStart = e.is_all_day ? startDay : new Date(e.start_time);
+          return evStart > now;
+        });
 
         if (firstFutureIndex !== -1) {
           const eventNodes = container.querySelectorAll(".event-card");
@@ -468,8 +472,11 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
                 filteredEvents.map((e) => {
                   const colorClass = EVENT_COLORS[e.color] || EVENT_COLORS["amber"];
                   const now = new Date();
-                  const isPast = new Date(e.end_time) < now;
-                  const isHappeningNow = new Date(e.start_time) <= now && new Date(e.end_time) >= now;
+                  const { startDay, endDay } = getEventLocalDayRange(e);
+                  const evDisplayStart = e.is_all_day ? startDay : new Date(e.start_time);
+                  const evDisplayEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
+                  const isPast = evDisplayEnd < now;
+                  const isHappeningNow = evDisplayStart <= now && evDisplayEnd >= now;
 
                   const timeStr = e.is_all_day
                     ? "All-day"

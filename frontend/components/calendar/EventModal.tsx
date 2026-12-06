@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from "react";
 import { startOfDay, endOfDay } from "date-fns";
 import { X, Calendar as CalendarIcon, AlignLeft, Palette, Trash2, CheckCircle2, Repeat, MapPin, Video } from "lucide-react";
 import { CalendarEvent } from "@/types/app.types";
+import { getAllDayDateRange } from "@/lib/calendarTime";
 import { useUiStore } from "@/store/uiStore";
 import { supabase } from "@/lib/supabase";
 import CustomDateTimePicker from "./CustomDateTimePicker";
@@ -317,8 +318,14 @@ export default function EventModal({
         setLocation(initialEvent.location || "");
         setMeetingUrl(initialEvent.meeting_url || "");
         setIsAllDay(initialEvent.is_all_day);
-        setStartTime(new Date(initialEvent.start_time));
-        setEndTime(new Date(initialEvent.end_time));
+        if (initialEvent.is_all_day) {
+          const { startDay, endDay } = getAllDayDateRange(initialEvent.start_time, initialEvent.end_time);
+          setStartTime(startDay);
+          setEndTime(endOfDay(endDay));
+        } else {
+          setStartTime(new Date(initialEvent.start_time));
+          setEndTime(new Date(initialEvent.end_time));
+        }
         setColor(initialEvent.color || "amber");
         setIsReadOnly(initialEvent.is_readonly || false);
 
@@ -341,7 +348,10 @@ export default function EventModal({
           setCustomDays(pattern.split(":")[1].split(",").map(Number));
         } else {
           setRepeatSelect(pattern);
-          setCustomDays([new Date(initialEvent.start_time).getDay()]);
+          const customBaseDate = initialEvent.is_all_day
+            ? getAllDayDateRange(initialEvent.start_time, initialEvent.end_time).startDay
+            : new Date(initialEvent.start_time);
+          setCustomDays([customBaseDate.getDay()]);
         }
       } else {
         setTitle(defaultTitle || "");

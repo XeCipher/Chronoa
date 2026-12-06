@@ -15,6 +15,7 @@ import {
   differenceInCalendarDays,
 } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
+import { getAllDayDateRange, getEventLocalDayRange, getVisualEventEnd } from "@/lib/calendarTime";
 import { MapPin } from "lucide-react";
 
 interface Props {
@@ -32,20 +33,6 @@ interface Props {
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 const formatEventTime = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : format(d, "h:mm a"));
-
-const getVisualEnd = (start: Date, end: Date, isAllDay: boolean) => {
-  if (
-    !isAllDay &&
-    end > start &&
-    end.getHours() === 0 &&
-    end.getMinutes() === 0 &&
-    end.getSeconds() === 0 &&
-    end.getMilliseconds() === 0
-  ) {
-    return new Date(end.getTime() - 1);
-  }
-  return end;
-};
 
 // Custom smooth scroll utility for a deliberate, slow animation
 const smoothScrollTo = (element: HTMLElement, targetPosition: number, duration: number) => {
@@ -125,12 +112,13 @@ export default function WeekView({
   }, [currentDate, daysCount]);
 
   const allDayEvents = useMemo(() => {
+    const firstDayStr = format(days[0], "yyyy-MM-dd");
+    const lastDayStr = format(days[days.length - 1], "yyyy-MM-dd");
     return events
       .filter((e) => e.is_all_day)
       .filter((e) => {
-        const start = new Date(e.start_time);
-        const end = new Date(e.end_time);
-        return start <= endOfDay(days[days.length - 1]) && end >= startOfDay(days[0]);
+        const { startStr, endStr } = getEventLocalDayRange(e);
+        return startStr <= lastDayStr && endStr >= firstDayStr;
       });
   }, [events, days]);
 
@@ -139,7 +127,7 @@ export default function WeekView({
       .filter((e) => !e.is_all_day)
       .filter((e) => {
         const start = new Date(e.start_time);
-        const visualEnd = getVisualEnd(start, new Date(e.end_time), e.is_all_day);
+        const visualEnd = getVisualEventEnd(start, new Date(e.end_time), e.is_all_day);
         return start <= endOfDay(days[days.length - 1]) && visualEnd >= startOfDay(days[0]);
       });
   }, [events, days]);
@@ -159,7 +147,7 @@ export default function WeekView({
     const dayEvents = timeEvents
       .filter((e) => {
         const start = new Date(e.start_time);
-        const visualEnd = getVisualEnd(start, new Date(e.end_time), e.is_all_day);
+        const visualEnd = getVisualEventEnd(start, new Date(e.end_time), e.is_all_day);
         const sStr = format(start, "yyyy-MM-dd");
         const eStr = format(visualEnd, "yyyy-MM-dd");
         const dStr = format(day, "yyyy-MM-dd");
@@ -306,10 +294,9 @@ export default function WeekView({
           >
             {days.map((day, colIdx) => {
               const dayAllDayEvents = allDayEvents.filter((e) => {
-                const sStr = format(new Date(e.start_time), "yyyy-MM-dd");
-                const eStr = format(new Date(e.end_time), "yyyy-MM-dd");
+                const { startStr, endStr } = getEventLocalDayRange(e);
                 const dStr = format(day, "yyyy-MM-dd");
-                return dStr >= sStr && dStr <= eStr;
+                return dStr >= startStr && dStr <= endStr;
               });
               return (
                 <div
@@ -328,14 +315,13 @@ export default function WeekView({
                     if (!ev || ev.is_readonly) return;
 
                     if (ev.is_all_day) {
-                      const sourceDate = sourceDayStr
-                        ? new Date(`${sourceDayStr}T00:00:00`)
-                        : startOfDay(new Date(ev.start_time));
+                      const { startDay, endDay } = getAllDayDateRange(ev.start_time, ev.end_time);
+                      const sourceDate = sourceDayStr ? new Date(`${sourceDayStr}T00:00:00`) : startDay;
                       const dayDiff = differenceInCalendarDays(startOfDay(day), startOfDay(sourceDate));
                       if (dayDiff === 0) return;
 
-                      const newStart = addDays(new Date(ev.start_time), dayDiff);
-                      const newEnd = addDays(new Date(ev.end_time), dayDiff);
+                      const newStart = startOfDay(addDays(startDay, dayDiff));
+                      const newEnd = endOfDay(addDays(endDay, dayDiff));
                       onEventMove(ev, newStart, newEnd, true);
                     } else {
                       const newStart = startOfDay(day);

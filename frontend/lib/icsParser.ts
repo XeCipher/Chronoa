@@ -1,6 +1,8 @@
 // frontend/lib/icsParser.ts
+import { addDays } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
 import { supabase } from "@/lib/supabase";
+import { getAllDayDateRange } from "@/lib/calendarTime";
 
 const unescapeICSText = (value: string) =>
   value
@@ -8,6 +10,135 @@ const unescapeICSText = (value: string) =>
     .replace(/\\,/g, ",")
     .replace(/\\;/g, ";")
     .replace(/\\\\/g, "\\");
+
+const WINDOWS_TO_IANA: Record<string, string> = {
+  "UTC": "UTC",
+  "Coordinated Universal Time": "UTC",
+  "India Standard Time": "Asia/Kolkata",
+  "Tokyo Standard Time": "Asia/Tokyo",
+  "Korea Standard Time": "Asia/Seoul",
+  "China Standard Time": "Asia/Shanghai",
+  "Taipei Standard Time": "Asia/Taipei",
+  "Singapore Standard Time": "Asia/Singapore",
+  "SE Asia Standard Time": "Asia/Bangkok",
+  "AUS Eastern Standard Time": "Australia/Sydney",
+  "GMT Standard Time": "Europe/London",
+  "W. Europe Standard Time": "Europe/Berlin",
+  "Central European Standard Time": "Europe/Warsaw",
+  "Romance Standard Time": "Europe/Paris",
+  "Central Europe Standard Time": "Europe/Budapest",
+  "E. Europe Standard Time": "Europe/Chisinau",
+  "FLE Standard Time": "Europe/Kyiv",
+  "GTB Standard Time": "Europe/Bucharest",
+  "Eastern Standard Time": "America/New_York",
+  "US Eastern Standard Time": "America/Indiana/Indianapolis",
+  "Central Standard Time": "America/Chicago",
+  "Mountain Standard Time": "America/Denver",
+  "US Mountain Standard Time": "America/Phoenix",
+  "Pacific Standard Time": "America/Los_Angeles",
+  "Alaskan Standard Time": "America/Anchorage",
+  "Hawaiian Standard Time": "Pacific/Honolulu",
+  "Atlantic Standard Time": "America/Halifax",
+  "Newfoundland Standard Time": "America/St_Johns",
+  "E. South America Standard Time": "America/Sao_Paulo",
+  "Arabian Standard Time": "Asia/Dubai",
+  "Israel Standard Time": "Asia/Jerusalem",
+  "Russian Standard Time": "Europe/Moscow",
+};
+
+const isValidIANATimeZone = (tz: string): boolean => {
+  try {
+    Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const resolveIANATimeZone = (rawTzid?: string | null): string | null => {
+  if (!rawTzid) return null;
+  const cleaned = rawTzid.replace(/^["']|["']$/g, "").trim();
+  if (!cleaned) return null;
+
+  if (WINDOWS_TO_IANA[cleaned]) return WINDOWS_TO_IANA[cleaned];
+  if (isValidIANATimeZone(cleaned)) return cleaned;
+
+  // Handle prefixed TZIDs like /citadel.org/20070227_1/Asia/Tokyo
+  const parts = cleaned.split("/").filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const candidate = parts.slice(i).join("/");
+    if (isValidIANATimeZone(candidate)) return candidate;
+  }
+
+  return null;
+};
+
+const extractTzid = (keyRaw: string): string | null => {
+  const segments = keyRaw.split(";").slice(1);
+  for (const seg of segments) {
+    const eqIdx = seg.indexOf("=");
+    if (eqIdx === -1) continue;
+    const pName = seg.substring(0, eqIdx).trim().toUpperCase();
+    if (pName === "TZID") {
+      return resolveIANATimeZone(seg.substring(eqIdx + 1));
+    }
+  }
+  return null;
+};
+
+const zonedWallTimeToDate = (
+  y: number,
+  m: number,
+  d: number,
+  h: number,
+  min: number,
+  s: number,
+  timeZone: string
+): Date => {
+  const utcGuess = Date.UTC(y, m, d, h, min, s);
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+
+  const getZoneTimestamp = (ms: number) => {
+    const parts = dtf.formatToParts(new Date(ms));
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = parseInt(p.value, 10);
+    }
+    return Date.UTC(
+      map.year,
+      map.month - 1,
+      map.day,
+      map.hour === 24 ? 0 : map.hour,
+      map.minute,
+      map.second
+    );
+  };
+
+  // Run two passes so DST transition offsets resolve cleanly
+  const offset1 = getZoneTimestamp(utcGuess) - utcGuess;
+  let candidate = utcGuess - offset1;
+  const offset2 = getZoneTimestamp(candidate) - candidate;
+  candidate = utcGuess - offset2;
+  return new Date(candidate);
+};
+
+const findPropertyColon = (line: string): number => {
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '"') inQuotes = !inQuotes;
+    else if (line[i] === ":" && !inQuotes) return i;
+  }
+  return -1;
+};
 
 export function parseICS(icsText: string, color: string, userId: string, sourceId: string): Partial<CalendarEvent>[] {
   const events: Partial<CalendarEvent>[] = [];
@@ -17,16 +148,15 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
   const lines = unfolded.split(/\r?\n/);
 
   let currentEvent: any = null;
+  let inAlarm = false;
 
   const oneYearAgo = new Date();
   oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
   const twoYearsFuture = new Date();
   twoYearsFuture.setFullYear(twoYearsFuture.getFullYear() + 2);
 
-  const parseDate = (line: string, isAllDay: boolean) => {
-    const parts = line.split(":");
-    const rawDate = parts[parts.length - 1];
-    const str = rawDate.replace(/[^0-9TZ]/g, "");
+  const parseDate = (keyRaw: string, val: string, isAllDay: boolean) => {
+    const str = val.replace(/[^0-9TZ]/g, "");
 
     if (str.length >= 8) {
       const y = parseInt(str.substring(0, 4), 10);
@@ -48,6 +178,12 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
         if (str.endsWith("Z")) {
           return new Date(Date.UTC(y, m, d, h, min, s));
         }
+
+        const tzid = extractTzid(keyRaw);
+        if (tzid) {
+          return zonedWallTimeToDate(y, m, d, h, min, s, tzid);
+        }
+
         return new Date(y, m, d, h, min, s);
       }
     }
@@ -57,13 +193,18 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
   for (const line of lines) {
     if (line.startsWith("BEGIN:VEVENT")) {
       currentEvent = { color, is_all_day: false, is_readonly: true, user_id: userId, source_id: sourceId };
+      inAlarm = false;
     } else if (line.startsWith("END:VEVENT") && currentEvent) {
       if (currentEvent.start_time) {
         if (!currentEvent.end_time) {
           const end = new Date(currentEvent.start_time);
-          if (currentEvent.is_all_day) end.setDate(end.getDate() + 1);
-          else end.setHours(end.getHours() + 1);
-          currentEvent.end_time = end;
+          if (currentEvent.is_all_day) {
+            end.setDate(end.getDate() + 1);
+            currentEvent.end_time = new Date(end.getTime() - 1);
+          } else {
+            end.setHours(end.getHours() + 1);
+            currentEvent.end_time = end;
+          }
         }
 
         if (currentEvent.start_time >= oneYearAgo && currentEvent.start_time <= twoYearsFuture) {
@@ -76,8 +217,19 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
         }
       }
       currentEvent = null;
+      inAlarm = false;
     } else if (currentEvent) {
-      const colonIndex = line.indexOf(":");
+      if (line.startsWith("BEGIN:VALARM")) {
+        inAlarm = true;
+        continue;
+      }
+      if (line.startsWith("END:VALARM")) {
+        inAlarm = false;
+        continue;
+      }
+      if (inAlarm) continue;
+
+      const colonIndex = findPropertyColon(line);
       if (colonIndex === -1) continue;
 
       const keyRaw = line.substring(0, colonIndex);
@@ -90,10 +242,10 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
       else if (key === "DTSTART") {
         const isAllDay = keyRaw.includes("VALUE=DATE") || val.indexOf("T") === -1;
         if (isAllDay) currentEvent.is_all_day = true;
-        currentEvent.start_time = parseDate(line, isAllDay);
+        currentEvent.start_time = parseDate(keyRaw, val, isAllDay);
       } else if (key === "DTEND") {
         const isAllDay = keyRaw.includes("VALUE=DATE") || val.indexOf("T") === -1;
-        currentEvent.end_time = parseDate(line, isAllDay);
+        currentEvent.end_time = parseDate(keyRaw, val, isAllDay);
         // ICS all-day end dates are exclusive (next day midnight). Adjust back 1 ms so it stays on the right day.
         if (isAllDay && currentEvent.end_time) {
           currentEvent.end_time = new Date(currentEvent.end_time.getTime() - 1);
@@ -108,10 +260,15 @@ export function exportICS(events: CalendarEvent[]): string {
   let ics = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Chronoa//EN\n";
 
   const formatDate = (date: Date, isAllDay: boolean) => {
+    if (isAllDay) {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, "0");
+      const d = String(date.getDate()).padStart(2, "0");
+      return `${y}${m}${d}`;
+    }
     const y = date.getUTCFullYear();
     const m = String(date.getUTCMonth() + 1).padStart(2, "0");
     const d = String(date.getUTCDate()).padStart(2, "0");
-    if (isAllDay) return `${y}${m}${d}`;
     const h = String(date.getUTCHours()).padStart(2, "0");
     const min = String(date.getUTCMinutes()).padStart(2, "0");
     const s = String(date.getUTCSeconds()).padStart(2, "0");
@@ -123,13 +280,14 @@ export function exportICS(events: CalendarEvent[]): string {
     ics += `UID:${e.id}\n`;
     ics += `DTSTAMP:${formatDate(new Date(), false)}\n`;
 
-    const start = new Date(e.start_time);
-    const end = new Date(e.end_time);
-
     if (e.is_all_day) {
-      ics += `DTSTART;VALUE=DATE:${formatDate(start, true)}\n`;
-      ics += `DTEND;VALUE=DATE:${formatDate(end, true)}\n`;
+      const { startDay, endDay } = getAllDayDateRange(e.start_time, e.end_time);
+      const exclusiveEnd = addDays(endDay, 1);
+      ics += `DTSTART;VALUE=DATE:${formatDate(startDay, true)}\n`;
+      ics += `DTEND;VALUE=DATE:${formatDate(exclusiveEnd, true)}\n`;
     } else {
+      const start = new Date(e.start_time);
+      const end = new Date(e.end_time);
       ics += `DTSTART:${formatDate(start, false)}\n`;
       ics += `DTEND:${formatDate(end, false)}\n`;
     }

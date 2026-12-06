@@ -155,6 +155,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     let cleanupForegroundListeners: (() => void) | null = null;
 
     const hydrateProfileAndSubscribe = async (currentUserId: string) => {
+      const syncTimezoneIfNeeded = async (profileRow: any) => {
+        if (!profileRow) return;
+        const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (userTimezone && (profileRow as any).timezone !== userTimezone) {
+          await supabase
+            .from("profiles")
+            .update({ timezone: userTimezone })
+            .eq("id", currentUserId);
+        }
+      };
+
       supabase
         .from("profiles")
         .update({ last_accessed_at: new Date().toISOString() })
@@ -170,13 +181,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       if (!isMounted) return;
 
       if (profile) {
-        const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if ((profile as any).timezone !== userTimezone) {
-          await supabase
-            .from("profiles")
-            .update({ timezone: userTimezone })
-            .eq("id", currentUserId);
-        }
+        await syncTimezoneIfNeeded(profile);
 
         try {
           if (profile.weather_city) {
@@ -252,7 +257,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         )
         .subscribe();
 
-      // Re-sync clock & UI preferences when waking a sleeping laptop or returning to the mobile app
+      // Re-sync timezone, clock & UI preferences when waking a sleeping laptop or returning to the mobile app
       let lastForegroundSync = 0;
       const syncOnForeground = async () => {
         if (document.visibilityState === "hidden") return;
@@ -267,6 +272,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           .single();
 
         if (!isMounted || !latest) return;
+        await syncTimezoneIfNeeded(latest);
         applyProfileSettings(latest);
       };
 
@@ -488,7 +494,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!hotkeysEnabled) return;
+      if (!hotkeysEnabled || e.isComposing || e.keyCode === 229) return;
 
       const isAlt = e.altKey;
       const isTyping =
