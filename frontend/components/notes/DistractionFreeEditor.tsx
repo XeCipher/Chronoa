@@ -12,6 +12,7 @@ import Link from "@tiptap/extension-link";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Extension } from "@tiptap/core";
+import { flushOfflineNotesKeepalive } from "@/lib/notesSync";
 import {
   Clock,
   Bold,
@@ -417,6 +418,10 @@ function DistractionFreeEditorInner({
   const [mounted, setMounted] = useState(false);
   const [saveStatus, setSaveStatus] = useState("Saved");
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const isUnmountedRef = useRef(false);
+  const isDirtyRef = useRef(false);
+  const lastAppliedPropContentRef = useRef<string>(initialContent || "<p></p>");
+
   const [isMobileKeyboardOpen, setIsMobileKeyboardOpen] = useState(false);
   const [isTitleFocused, setIsTitleFocused] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
@@ -433,6 +438,7 @@ function DistractionFreeEditorInner({
   const noteTypeRef = useRef(noteType);
   const editorStateKeyRef = useRef(editorStateKey);
   const isSandboxRef = useRef(isSandbox);
+  const isEditableRef = useRef(isEditable);
 
   useEffect(() => {
     setMounted(true);
@@ -458,6 +464,10 @@ function DistractionFreeEditorInner({
   useEffect(() => {
     isSandboxRef.current = isSandbox;
   }, [isSandbox]);
+
+  useEffect(() => {
+    isEditableRef.current = isEditable;
+  }, [isEditable]);
 
   if (isClosingMobile && !prevClosingMobileRef.current) {
     wasKeyboardOpenOnCloseRef.current = isMobileKeyboardOpenRef.current;
@@ -666,6 +676,19 @@ function DistractionFreeEditorInner({
         to: ed.state.selection.to,
       };
 
+      // Flush pending debounced edits immediately when leaving the editor or switching windows
+      if (saveTimeoutRef.current && isEditableRef.current && !ed.isDestroyed) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+        const html = ed.getHTML();
+        isDirtyRef.current = false;
+        lastAppliedPropContentRef.current = html;
+        onSaveRef.current(html, noteTypeRef.current);
+        if (!isUnmountedRef.current) {
+          setSaveStatus("Saved");
+        }
+      }
+
       if (!isSandboxRef.current && editorStateKeyRef.current) {
         useUiStore.getState().setEditorCursorState(editorStateKeyRef.current, {
           from: ed.state.selection.from,
@@ -683,8 +706,9 @@ function DistractionFreeEditorInner({
       ensureCursorVisibleRef.current(ed);
     },
     onUpdate: ({ editor: ed }) => {
-      if (!isEditable) return;
+      if (!isEditableRef.current) return;
       lastTypeTimeRef.current = Date.now();
+      isDirtyRef.current = true;
       latestSelectionRef.current = {
         from: ed.state.selection.from,
         to: ed.state.selection.to,
@@ -693,15 +717,34 @@ function DistractionFreeEditorInner({
       setSaveStatus("Saving...");
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = setTimeout(() => {
-        onSaveRef.current(ed.getHTML(), noteTypeRef.current);
-        setSaveStatus("Saved");
         saveTimeoutRef.current = null;
-      }, 1000);
+        const html = ed.getHTML();
+        isDirtyRef.current = false;
+        lastAppliedPropContentRef.current = html;
+        onSaveRef.current(html, noteTypeRef.current);
+        if (!isUnmountedRef.current) {
+          setSaveStatus("Saved");
+        }
+      }, 600);
 
       ensureCursorVisibleRef.current(ed);
     },
     immediatelyRender: false,
   });
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimeoutRef.current && editor && !editor.isDestroyed && isEditableRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+      const html = editor.getHTML();
+      isDirtyRef.current = false;
+      lastAppliedPropContentRef.current = html;
+      onSaveRef.current(html, noteTypeRef.current);
+      if (!isUnmountedRef.current) {
+        setSaveStatus("Saved");
+      }
+    }
+  }, [editor]);
 
   // Keep editable state synchronized without emitting spurious updates
   useEffect(() => {
@@ -761,17 +804,62 @@ function DistractionFreeEditorInner({
     });
   }, [editor, editorStateKey, isSandbox, shouldFocusOnMount]);
 
-  // Sync external updates silently (TipTap v3 defaults emitUpdate to true unless passed false)
+  // Apply remote updates even if the editor is focused, as long as there are no unsaved local edits
   useEffect(() => {
-    if (editor && initialContent !== undefined) {
-      if (!editor.isFocused && !saveTimeoutRef.current) {
-        const currentHTML = editor.getHTML();
-        if (currentHTML !== initialContent) {
-          editor.commands.setContent(initialContent, { emitUpdate: false });
-        }
-      }
+    if (!editor || initialContent === undefined) return;
+    const targetHtml = initialContent || "<p></p>";
+    if (isDirtyRef.current || saveTimeoutRef.current) return;
+    if (targetHtml === lastAppliedPropContentRef.current) return;
+
+    const currentHTML = editor.getHTML();
+    if (currentHTML === targetHtml) {
+      lastAppliedPropContentRef.current = targetHtml;
+      return;
+    }
+
+    const wasFocused = editor.isFocused;
+    const { from, to } = editor.state.selection;
+    editor.commands.setContent(targetHtml, { emitUpdate: false });
+    lastAppliedPropContentRef.current = targetHtml;
+
+    if (wasFocused) {
+      const maxPos = editor.state.doc.content.size;
+      try {
+        editor.commands.setTextSelection({
+          from: Math.min(from, maxPos),
+          to: Math.min(to, maxPos),
+        });
+      } catch (_) {}
     }
   }, [initialContent, editor]);
+
+  // Flush pending saves before browser backgrounding, tab switch, or page close
+  useEffect(() => {
+    if (!editor || !isEditable) return;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSave();
+      }
+    };
+
+    const handlePageUnload = () => {
+      flushPendingSave();
+      if (!isSandboxRef.current) {
+        flushOfflineNotesKeepalive();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageUnload);
+    window.addEventListener("beforeunload", handlePageUnload);
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageUnload);
+      window.removeEventListener("beforeunload", handlePageUnload);
+    };
+  }, [editor, isEditable, flushPendingSave]);
 
   // Explicit programmatic focus helper (used by desktop container clicks and Enter on note title)
   useEffect(() => {
@@ -913,11 +1001,12 @@ function DistractionFreeEditorInner({
 
   // ── Cleanup: Flush Pending Saves & Store Cursor Position ───────────────────
   useEffect(() => {
+    isUnmountedRef.current = false;
+
     return () => {
-      if (saveTimeoutRef.current && editor) {
-        clearTimeout(saveTimeoutRef.current);
-        onSaveRef.current(editor.getHTML(), noteTypeRef.current);
-      }
+      isUnmountedRef.current = true;
+      flushPendingSave();
+
       if (!isSandboxRef.current && editorStateKeyRef.current && editor) {
         const wasJustFocused =
           isFocusedRef.current ||
@@ -930,7 +1019,7 @@ function DistractionFreeEditorInner({
         });
       }
     };
-  }, [editor]);
+  }, [editor, flushPendingSave]);
 
   // ── Auto-Focus on Mount (Desktop only for newly created items) ─────────────
   useEffect(() => {
