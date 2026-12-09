@@ -54,6 +54,14 @@ interface Props {
   isSandbox?: boolean;
 }
 
+type CaretDocument = Document & {
+  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+};
+
+const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
+const SINGLE_URL_REGEX = /^https?:\/\/[^\s]+$/i;
+
 const escapeRegExp = (string: string) => {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 };
@@ -119,6 +127,60 @@ const setCaretOffset = (root: HTMLElement, targetOffset: number) => {
   sel.addRange(range);
 };
 
+// Reads plain text cleanly even when Safari/Firefox insert <br> or block wrappers on line breaks
+const readEditableText = (el: HTMLElement): string => {
+  let out = "";
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node.nodeValue || "").replace(/\u00A0/g, " ");
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const elem = node as HTMLElement;
+      const tag = elem.tagName;
+      if (tag === "BR") {
+        out += "\n";
+        return;
+      }
+      const isBlock =
+        tag === "DIV" ||
+        tag === "P" ||
+        tag === "LI" ||
+        tag === "TR" ||
+        /^H[1-6]$/.test(tag);
+      if (isBlock && out.length > 0 && !out.endsWith("\n")) {
+        out += "\n";
+      }
+      elem.childNodes.forEach(walk);
+    }
+  };
+  el.childNodes.forEach(walk);
+  return out;
+};
+
+const extractClipboardPlainText = (dataTransfer: DataTransfer | null | undefined): string => {
+  if (!dataTransfer) return "";
+
+  let text = dataTransfer.getData("text/plain");
+  if (!text) {
+    const html = dataTransfer.getData("text/html");
+    if (html) {
+      try {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        doc.querySelectorAll("style, script, title, meta").forEach((el) => el.remove());
+        text = readEditableText(doc.body);
+      } catch {
+        text = "";
+      }
+    }
+  }
+
+  return text
+    .replace(/\u00A0/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\n+|\n+$/g, "");
+};
+
 export default function RecursiveCheckbox({
   task,
   isEditMode,
@@ -151,6 +213,8 @@ export default function RecursiveCheckbox({
   const blurredByWindowSwitchRef = useRef(false);
   const lastBlurTimeRef = useRef<number>(0);
   const blurCollapseTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const hasEditedRef = useRef(false);
+  const isInternalTextDragRef = useRef(false);
 
   // Track collapse hover instruction views so it stops appearing after the first 3 times
   const collapseHoverStartRef = useRef<number | null>(null);
@@ -170,6 +234,7 @@ export default function RecursiveCheckbox({
   const { addInstance, setTitle: setTimerTitle, setActiveTab, setForceShowWidgets } = useTimerStore();
 
   const [localTitle, setLocalTitle] = useState(task.title);
+  const [renderKey, setRenderKey] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isOverflowing, setIsOverflowing] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -340,7 +405,7 @@ export default function RecursiveCheckbox({
     const observer = new ResizeObserver(checkOverflow);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isExpanded, task.title]);
+  }, [isExpanded, task.title, localTitle, renderKey]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -406,7 +471,7 @@ export default function RecursiveCheckbox({
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     if (!textRef.current) return;
 
-    let newTitle = textRef.current.textContent || "";
+    let newTitle = readEditableText(textRef.current);
     if (!newTitle.trim()) {
       newTitle = "New Item";
     } else {
@@ -419,6 +484,7 @@ export default function RecursiveCheckbox({
   };
 
   const handleInput = () => {
+    hasEditedRef.current = true;
     if (textRef.current && document.hasFocus() && document.activeElement === textRef.current) {
       const offset = getCaretOffset(textRef.current);
       if (offset !== null) lastCaretOffsetRef.current = offset;
@@ -426,16 +492,161 @@ export default function RecursiveCheckbox({
 
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-      const newTitle = textRef.current?.textContent || "";
+      const newTitle = textRef.current ? readEditableText(textRef.current) : "";
       if (newTitle.trim() && newTitle.trim() !== task.title) {
         onUpdate(task.id, { title: newTitle.trim() });
       }
     }, 1000);
   };
 
+  // Strip any stray HTML elements (like styled spans, fonts, or stale links) left inside the editable span
+  const sanitizeEditableChildren = (el: HTMLElement) => {
+    const candidates = Array.from(el.querySelectorAll("*")).filter((child) => {
+      if (child.tagName === "BR") return false;
+      if (child.tagName === "A") {
+        const href = child.getAttribute("href") || "";
+        const txt = child.textContent || "";
+        return !(txt === href && SINGLE_URL_REGEX.test(txt));
+      }
+      return true;
+    });
+
+    if (candidates.length === 0) return;
+
+    const caretOffset = getCaretOffset(el);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const child = candidates[i];
+      const parent = child.parentNode;
+      if (!parent) continue;
+      while (child.firstChild) {
+        parent.insertBefore(child.firstChild, child);
+      }
+      parent.removeChild(child);
+    }
+
+    el.normalize();
+    if (caretOffset !== null) {
+      setCaretOffset(el, caretOffset);
+    }
+  };
+
+  const insertPlainTextIntoEditable = (el: HTMLElement, plainText: string) => {
+    if (document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+    }
+
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const containerEl =
+        range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.commonAncestorContainer as Element)
+          : range.commonAncestorContainer.parentElement;
+      const commonAnchor = containerEl?.closest("a");
+
+      // Expand selection over an existing <a> tag if all of its text is being replaced
+      if (commonAnchor && el.contains(commonAnchor) && commonAnchor !== el) {
+        if (range.toString().length >= (commonAnchor.textContent?.length || 0)) {
+          const nextRange = document.createRange();
+          nextRange.selectNode(commonAnchor);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+        }
+      }
+    }
+
+    // Use execCommand on single-line text to preserve native undo, and a direct Text node for multi-line text so browsers don't inject <div> wrappers
+    let inserted = false;
+    if (!plainText.includes("\n")) {
+      try {
+        inserted = document.execCommand("insertText", false, plainText);
+      } catch {
+        inserted = false;
+      }
+    }
+
+    if (!inserted) {
+      const fallbackSel = window.getSelection();
+      const textNode = document.createTextNode(plainText);
+      if (fallbackSel && fallbackSel.rangeCount > 0 && el.contains(fallbackSel.getRangeAt(0).commonAncestorContainer)) {
+        const range = fallbackSel.getRangeAt(0);
+        range.deleteContents();
+        range.insertNode(textNode);
+        range.setStartAfter(textNode);
+        range.collapse(true);
+        fallbackSel.removeAllRanges();
+        fallbackSel.addRange(range);
+      } else {
+        el.appendChild(textNode);
+        setCaretOffset(el, el.textContent?.length || 0);
+      }
+    }
+
+    sanitizeEditableChildren(el);
+    handleInput();
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLSpanElement>) => {
+    if (!allowTextEdit) return;
+    e.preventDefault();
+
+    const plainText = extractClipboardPlainText(e.clipboardData);
+    if (!plainText || !textRef.current) return;
+
+    hasEditedRef.current = true;
+    insertPlainTextIntoEditable(textRef.current, plainText);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLSpanElement>) => {
+    if (!allowTextEdit) {
+      e.preventDefault();
+      return;
+    }
+
+    if (isInternalTextDragRef.current) {
+      isInternalTextDragRef.current = false;
+      hasEditedRef.current = true;
+      requestAnimationFrame(() => {
+        if (textRef.current) {
+          sanitizeEditableChildren(textRef.current);
+          handleInput();
+        }
+      });
+      return;
+    }
+
+    e.preventDefault();
+    const plainText = extractClipboardPlainText(e.dataTransfer);
+    if (!plainText || !textRef.current) return;
+
+    const doc = document as CaretDocument;
+    const sel = window.getSelection();
+    if (sel) {
+      let dropRange: Range | null = null;
+      if (typeof doc.caretRangeFromPoint === "function") {
+        dropRange = doc.caretRangeFromPoint(e.clientX, e.clientY);
+      } else if (typeof doc.caretPositionFromPoint === "function") {
+        const pos = doc.caretPositionFromPoint(e.clientX, e.clientY);
+        if (pos) {
+          dropRange = document.createRange();
+          dropRange.setStart(pos.offsetNode, pos.offset);
+          dropRange.collapse(true);
+        }
+      }
+
+      if (dropRange && textRef.current.contains(dropRange.commonAncestorContainer)) {
+        sel.removeAllRanges();
+        sel.addRange(dropRange);
+      }
+    }
+
+    hasEditedRef.current = true;
+    insertPlainTextIntoEditable(textRef.current, plainText);
+  };
+
   const handleSendToFocus = (tab: "timer" | "stopwatch") => {
     saveCurrentText();
-    const title = textRef.current?.textContent || task.title;
+    const title = textRef.current ? readEditableText(textRef.current) : task.title;
 
     if (isSandbox) {
       window.dispatchEvent(new CustomEvent("sandbox-send-focus", { detail: { tab, title } }));
@@ -606,15 +817,13 @@ export default function RecursiveCheckbox({
   };
   const descendantColors = isCollapsed ? getDescendantColors(task) : [];
 
-  const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
-
   const renderTitle = () => {
     if (!localTitle) return null;
 
     const parts = localTitle.split(URL_REGEX);
 
     return parts.map((part, i) => {
-      if (part.match(URL_REGEX)) {
+      if (SINGLE_URL_REGEX.test(part)) {
         return (
           <a
             key={i}
@@ -1035,6 +1244,7 @@ export default function RecursiveCheckbox({
 
           <div className="flex items-center gap-1.5 w-full">
             <span
+              key={renderKey}
               ref={textRef}
               data-task-id={task.id}
               contentEditable={allowTextEdit}
@@ -1078,6 +1288,16 @@ export default function RecursiveCheckbox({
                 }
               }}
               onInput={handleInput}
+              onPaste={handlePaste}
+              onDragStart={(e) => {
+                if (e.target === textRef.current || textRef.current?.contains(e.target as Node)) {
+                  isInternalTextDragRef.current = true;
+                }
+              }}
+              onDragEnd={() => {
+                isInternalTextDragRef.current = false;
+              }}
+              onDrop={handleDrop}
               onBlur={() => {
                 saveCurrentText();
                 lastBlurTimeRef.current = Date.now();
@@ -1098,7 +1318,12 @@ export default function RecursiveCheckbox({
                   isActiveEditorRef.current = false;
                   lastCaretOffsetRef.current = null;
                   setIsExpanded(false);
-                  setLocalTitle(textRef.current?.textContent?.trim() || "New Item");
+                  const latestTitle = textRef.current ? readEditableText(textRef.current).trim() || "New Item" : "New Item";
+                  setLocalTitle(latestTitle);
+                  if (hasEditedRef.current) {
+                    hasEditedRef.current = false;
+                    setRenderKey((k) => k + 1);
+                  }
                 }, 40);
               }}
               onKeyDown={(e) => {
@@ -1156,6 +1381,7 @@ export default function RecursiveCheckbox({
                     }
                   } else if (e.shiftKey) {
                     e.preventDefault();
+                    hasEditedRef.current = true;
                     document.execCommand("insertText", false, "\n");
                     handleInput();
                   } else {

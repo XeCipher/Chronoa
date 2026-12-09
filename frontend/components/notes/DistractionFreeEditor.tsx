@@ -114,6 +114,57 @@ const buildPreviewHtml = (rawHtml: string): string => {
   }
 };
 
+// Strip external background colors, text colors, font sizes, font families, and highlight wrappers on paste
+const sanitizePastedHTML = (html: string): string => {
+  if (typeof window === "undefined" || !html) return html;
+
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("style, meta, link, script, title").forEach((el) => el.remove());
+
+    doc.body.querySelectorAll("*").forEach((el) => {
+      el.removeAttribute("class");
+      el.removeAttribute("bgcolor");
+
+      const style = el.getAttribute("style");
+      if (style) {
+        const kept: string[] = [];
+        style.split(";").forEach((decl) => {
+          const idx = decl.indexOf(":");
+          if (idx === -1) return;
+          const prop = decl.slice(0, idx).trim().toLowerCase();
+          if (
+            prop === "font-weight" ||
+            prop === "font-style" ||
+            prop === "text-decoration" ||
+            prop === "text-decoration-line"
+          ) {
+            kept.push(decl.trim());
+          }
+        });
+        if (kept.length > 0) {
+          el.setAttribute("style", kept.join("; "));
+        } else {
+          el.removeAttribute("style");
+        }
+      }
+    });
+
+    doc.body.querySelectorAll("font, mark").forEach((el) => {
+      const parent = el.parentNode;
+      if (!parent) return;
+      while (el.firstChild) {
+        parent.insertBefore(el.firstChild, el);
+      }
+      parent.removeChild(el);
+    });
+
+    return doc.body.innerHTML;
+  } catch {
+    return html;
+  }
+};
+
 // ProseMirror plugin to seamlessly auto-merge adjacent lists of the same type.
 const MergeListsPlugin = Extension.create({
   name: "mergeLists",
@@ -632,6 +683,7 @@ function DistractionFreeEditorInner({
       clipboardTextSerializer: (slice) => {
         return slice.content.textBetween(0, slice.content.size, "\n");
       },
+      transformPastedHTML: sanitizePastedHTML,
       attributes: {
         class:
           "chronoa-editor select-text focus:outline-none w-full flex-1 h-full min-h-[70vh] text-[#3d3b33] dark:text-[#e0e0e0] pb-[48vh] md:pb-[30vh] cursor-text",

@@ -440,6 +440,47 @@ export default function EventModal({
 
   if (!isOpen) return null;
 
+  const handleTitlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (isReadOnly) return;
+    e.preventDefault();
+
+    const clipboardData = e.clipboardData;
+    let plainText = clipboardData?.getData("text/plain") ?? "";
+    if (!plainText && clipboardData) {
+      const html = clipboardData.getData("text/html");
+      if (html) {
+        try {
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          doc.querySelectorAll("style, script, title, meta").forEach((el) => el.remove());
+          plainText = doc.body.textContent || "";
+        } catch {
+          plainText = "";
+        }
+      }
+    }
+
+    const cleaned = plainText
+      .replace(/\u00A0/g, " ")
+      .replace(/^[\r\n]+|[\r\n]+$/g, "")
+      .replace(/[\r\n]+/g, " ");
+
+    if (!cleaned) return;
+
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? title.length;
+    const end = el.selectionEnd ?? title.length;
+    const nextValue = title.slice(0, start) + cleaned + title.slice(end);
+    setTitle(nextValue);
+    setShowRecommendations(true);
+
+    requestAnimationFrame(() => {
+      if (titleTextareaRef.current) {
+        const caret = start + cleaned.length;
+        titleTextareaRef.current.setSelectionRange(caret, caret);
+      }
+    });
+  };
+
   const toggleCustomDay = (dayId: number) => {
     if (isReadOnly) return;
     setCustomDays((prev) => (prev.includes(dayId) ? prev.filter((d) => d !== dayId) : [...prev, dayId].sort()));
@@ -673,6 +714,7 @@ export default function EventModal({
                 setTitle(e.target.value.replace(/\n/g, ""));
                 setShowRecommendations(true);
               }}
+              onPaste={handleTitlePaste}
               onFocus={() => setShowRecommendations(true)}
               disabled={isReadOnly}
               className={`flex-1 min-w-0 w-full text-2xl sm:text-3xl font-serif outline-none resize-none no-scrollbar placeholder:text-[#c4c0b8] dark:placeholder:text-[#555] transition-colors ${
