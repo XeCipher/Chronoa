@@ -9,6 +9,7 @@ import StarterKit from "@tiptap/starter-kit";
 import Heading from "@tiptap/extension-heading";
 import Underline from "@tiptap/extension-underline";
 import Link from "@tiptap/extension-link";
+import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer, Fragment, Slice } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Extension } from "@tiptap/core";
@@ -34,6 +35,7 @@ interface EditorProps {
   initialContent: string;
   isEditable?: boolean;
   onSave: (content: string, noteType?: "notes" | "journal") => void;
+  onLiveChange?: (content: string, noteType?: "notes" | "journal") => void;
   noteType?: "notes" | "journal";
   entryDate?: string;
   isSandbox?: boolean;
@@ -66,6 +68,119 @@ const PROMPTS = [
   "Write about a moment that brought you peace.",
   "What are your main intentions for today?",
 ];
+
+const BLOCK_CHILD_SELECTOR =
+  "p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, pre, table, hr";
+
+const isVisuallyEmptyElement = (el: Element): boolean => {
+  const text = (el.textContent || "").replace(/\u00A0/g, " ").trim();
+  if (text.length > 0) return false;
+  return !el.querySelector("img, video, audio, svg, iframe, hr, table");
+};
+
+const hasExplicitZeroMarginBottom = (styleAttr: string | null): boolean => {
+  if (!styleAttr) return false;
+  let zeroBottom = false;
+  styleAttr.split(";").forEach((decl) => {
+    const idx = decl.indexOf(":");
+    if (idx === -1) return;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const val = decl.slice(idx + 1).trim().toLowerCase().replace(/!important/g, "").trim();
+    if (prop === "margin-bottom") {
+      zeroBottom = /^0(?:px|pt|em|rem|%)?$/.test(val);
+    } else if (prop === "margin") {
+      const parts = val.split(/\s+/);
+      const bottomVal = parts.length === 1 ? parts[0] : parts.length === 2 ? parts[0] : parts[2];
+      if (bottomVal) zeroBottom = /^0(?:px|pt|em|rem|%)?$/.test(bottomVal);
+    }
+  });
+  return zeroBottom;
+};
+
+const hasPreWhiteSpace = (el: Element): boolean => {
+  const styleAttr = el.getAttribute("style");
+  if (!styleAttr) return false;
+  return /white-space\s*:\s*(pre|pre-wrap|pre-line|break-spaces)/i.test(styleAttr);
+};
+
+// Split a <p> containing <br> tags into separate <p> / empty <p></p> nodes while keeping inline styles
+const splitParagraphAtLineBreaks = (doc: Document, p: HTMLElement): HTMLElement[] => {
+  const fromDiv = p.getAttribute("data-chronoa-from-div");
+  const zeroMb = p.getAttribute("data-chronoa-zero-mb");
+
+  const makeParagraph = () => {
+    const el = doc.createElement("p");
+    if (fromDiv) el.setAttribute("data-chronoa-from-div", fromDiv);
+    if (zeroMb) el.setAttribute("data-chronoa-zero-mb", zeroMb);
+    return el;
+  };
+
+  const results: HTMLElement[] = [];
+  let currentP = makeParagraph();
+  const inlineStack: Element[] = [];
+  let cloneCounter = 0;
+
+  const getAppendTarget = (): HTMLElement => {
+    let target: HTMLElement = currentP;
+    for (const wrapper of inlineStack) {
+      const wrapperId = wrapper.getAttribute("data-chronoa-clone-id") || "";
+      const last = target.lastElementChild;
+      if (last && last.getAttribute("data-chronoa-clone-src") === wrapperId) {
+        target = last as HTMLElement;
+      } else {
+        const clone = wrapper.cloneNode(false) as HTMLElement;
+        clone.removeAttribute("data-chronoa-clone-id");
+        clone.setAttribute("data-chronoa-clone-src", wrapperId);
+        target.appendChild(clone);
+        target = clone;
+      }
+    }
+    return target;
+  };
+
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const elem = node as Element;
+      if (elem.tagName === "BR") {
+        results.push(currentP);
+        currentP = makeParagraph();
+        return;
+      }
+      const id = String(++cloneCounter);
+      elem.setAttribute("data-chronoa-clone-id", id);
+      inlineStack.push(elem);
+      Array.from(elem.childNodes).forEach(walk);
+      inlineStack.pop();
+      return;
+    }
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      const val = node.nodeValue || "";
+      if (val.length > 0) {
+        getAppendTarget().appendChild(doc.createTextNode(val));
+      }
+    }
+  };
+
+  Array.from(p.childNodes).forEach(walk);
+  results.push(currentP);
+
+  results.forEach((para) => {
+    para.querySelectorAll("[data-chronoa-clone-src]").forEach((el) => {
+      el.removeAttribute("data-chronoa-clone-src");
+    });
+    if (isVisuallyEmptyElement(para)) {
+      para.innerHTML = "";
+    }
+  });
+
+  // Drop the single invisible HTML trailing <br> at the end of a paragraph
+  if (results.length > 1 && isVisuallyEmptyElement(results[results.length - 1])) {
+    results.pop();
+  }
+
+  return results;
+};
 
 // Sanitize HTML and preserve collapsed heading visibility so the static slide-in preview matches TipTap
 const buildPreviewHtml = (rawHtml: string): string => {
@@ -114,15 +229,73 @@ const buildPreviewHtml = (rawHtml: string): string => {
   }
 };
 
-// Strip external background colors, text colors, font sizes, font families, and highlight wrappers on paste
+// Clean external styles/colors while preserving blank lines from external websites and editors
 const sanitizePastedHTML = (html: string): string => {
   if (typeof window === "undefined" || !html) return html;
 
   try {
     const doc = new DOMParser().parseFromString(html, "text/html");
-    doc.querySelectorAll("style, meta, link, script, title").forEach((el) => el.remove());
+    const isInternalProseMirror =
+      html.includes("data-pm-slice") || doc.querySelector("[data-pm-slice]") !== null;
+
+    doc.querySelectorAll("style, meta, link, script, title, br.Apple-interchange-newline").forEach((el) =>
+      el.remove()
+    );
+
+    if (!isInternalProseMirror) {
+      // Preserve literal newlines inside white-space: pre / pre-wrap / pre-line containers before stripping styles
+      doc.body.querySelectorAll("*").forEach((el) => {
+        if (el.closest("pre") || !hasPreWhiteSpace(el)) return;
+
+        const textNodes: Text[] = [];
+        const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let curr = walker.nextNode() as Text | null;
+        while (curr) {
+          const parentEl = curr.parentElement;
+          if (!parentEl?.closest("pre") && /[\r\n]/.test(curr.nodeValue || "")) {
+            textNodes.push(curr);
+          }
+          curr = walker.nextNode() as Text | null;
+        }
+
+        if (textNodes.length === 0) return;
+        const hasVisibleText = (el.textContent || "").trim().length > 0;
+
+        textNodes.forEach((textNode, idx) => {
+          let val = (textNode.nodeValue || "").replace(/\r\n?/g, "\n");
+          if (hasVisibleText) {
+            if (idx === 0 && textNode === el.firstChild) {
+              val = val.replace(/^\n/, "");
+            }
+            if (idx === textNodes.length - 1 && textNode === el.lastChild) {
+              val = val.replace(/\n$/, "");
+            }
+          }
+          if (!val.includes("\n")) {
+            textNode.nodeValue = val;
+            return;
+          }
+
+          const parts = val.split("\n");
+          const frag = doc.createDocumentFragment();
+          parts.forEach((part, partIdx) => {
+            if (partIdx > 0) {
+              frag.appendChild(doc.createElement("br"));
+            }
+            if (part.length > 0) {
+              frag.appendChild(doc.createTextNode(part));
+            }
+          });
+          textNode.parentNode?.replaceChild(frag, textNode);
+        });
+      });
+    }
 
     doc.body.querySelectorAll("*").forEach((el) => {
+      if (!isInternalProseMirror && el.tagName === "P" && hasExplicitZeroMarginBottom(el.getAttribute("style"))) {
+        el.setAttribute("data-chronoa-zero-mb", "1");
+      }
+
       el.removeAttribute("class");
       el.removeAttribute("bgcolor");
 
@@ -158,6 +331,126 @@ const sanitizePastedHTML = (html: string): string => {
       }
       parent.removeChild(el);
     });
+
+    if (!isInternalProseMirror) {
+      // Chronoa supports H1/H2; preserve H3-H6 visually as bold paragraphs with spacing
+      doc.body.querySelectorAll("h3, h4, h5, h6").forEach((heading) => {
+        const p = doc.createElement("p");
+        const hasSingleStrong =
+          heading.children.length === 1 &&
+          (heading.firstElementChild?.tagName === "STRONG" || heading.firstElementChild?.tagName === "B") &&
+          (heading.textContent || "").trim() === (heading.firstElementChild.textContent || "").trim();
+
+        if (hasSingleStrong) {
+          while (heading.firstChild) p.appendChild(heading.firstChild);
+        } else {
+          const strong = doc.createElement("strong");
+          while (heading.firstChild) strong.appendChild(heading.firstChild);
+          p.appendChild(strong);
+        }
+        heading.parentNode?.replaceChild(p, heading);
+      });
+
+      // Normalize leaf <div> elements (Apple Notes, Gmail, pre-wrap wrappers) into <p> tags
+      Array.from(doc.body.querySelectorAll("div"))
+        .reverse()
+        .forEach((div) => {
+          if (div.closest("pre")) return;
+          if (div.querySelector(BLOCK_CHILD_SELECTOR)) return;
+
+          if (isVisuallyEmptyElement(div)) {
+            const brCount = div.querySelectorAll("br").length;
+            const spacerCount = Math.max(1, brCount);
+            const frag = doc.createDocumentFragment();
+            for (let i = 0; i < spacerCount; i++) {
+              const spacer = doc.createElement("p");
+              spacer.setAttribute("data-chronoa-explicit-spacer", "1");
+              frag.appendChild(spacer);
+            }
+            div.parentNode?.replaceChild(frag, div);
+            return;
+          }
+
+          const p = doc.createElement("p");
+          p.setAttribute("data-chronoa-from-div", "1");
+          while (div.firstChild) p.appendChild(div.firstChild);
+          div.parentNode?.replaceChild(p, div);
+        });
+
+      // Wrap pure inline fragments containing <br> (e.g. a top-level white-space: pre-wrap <span>)
+      const hasTopLevelBlock = Array.from(doc.body.children).some((c) => c.matches(BLOCK_CHILD_SELECTOR));
+      if (!hasTopLevelBlock && doc.body.querySelector("br")) {
+        const p = doc.createElement("p");
+        p.setAttribute("data-chronoa-from-div", "1");
+        while (doc.body.firstChild) p.appendChild(doc.body.firstChild);
+        doc.body.appendChild(p);
+      }
+
+      // Normalize empty <p> / <p><br></p> and split <p> tags that use <br> for line breaks
+      Array.from(doc.body.querySelectorAll("p")).forEach((p) => {
+        if (p.closest("pre, li, blockquote, td, th")) return;
+
+        if (isVisuallyEmptyElement(p)) {
+          const brCount = p.querySelectorAll("br").length;
+          const spacerCount = Math.max(1, brCount);
+          const frag = doc.createDocumentFragment();
+          for (let i = 0; i < spacerCount; i++) {
+            const spacer = doc.createElement("p");
+            spacer.setAttribute("data-chronoa-explicit-spacer", "1");
+            frag.appendChild(spacer);
+          }
+          p.parentNode?.replaceChild(frag, p);
+          return;
+        }
+
+        if (p.querySelector("br")) {
+          const splitParagraphs = splitParagraphAtLineBreaks(doc, p);
+          const frag = doc.createDocumentFragment();
+          splitParagraphs.forEach((sp) => {
+            if (isVisuallyEmptyElement(sp)) {
+              sp.setAttribute("data-chronoa-explicit-spacer", "1");
+            }
+            frag.appendChild(sp);
+          });
+          p.parentNode?.replaceChild(frag, p);
+        }
+      });
+
+      // If external website HTML uses standard <p> margins instead of explicit blank paragraphs, preserve gaps
+      const hasExplicitSpacers = doc.body.querySelector("[data-chronoa-explicit-spacer]") !== null;
+      if (!hasExplicitSpacers) {
+        const containers: Element[] = [doc.body, ...Array.from(doc.body.querySelectorAll("div, section, article, main"))];
+        containers.forEach((container) => {
+          if (container.closest("li, ul, ol, blockquote, pre, td, th")) return;
+          const children = Array.from(container.children);
+          for (let i = 0; i < children.length - 1; i++) {
+            const curr = children[i];
+            const next = children[i + 1];
+            if (
+              curr.tagName === "P" &&
+              next.tagName === "P" &&
+              !isVisuallyEmptyElement(curr) &&
+              !isVisuallyEmptyElement(next) &&
+              !curr.hasAttribute("data-chronoa-from-div") &&
+              !next.hasAttribute("data-chronoa-from-div") &&
+              !curr.hasAttribute("data-chronoa-zero-mb")
+            ) {
+              const spacer = doc.createElement("p");
+              container.insertBefore(spacer, next);
+            }
+          }
+        });
+      }
+
+      doc.body
+        .querySelectorAll("[data-chronoa-explicit-spacer], [data-chronoa-from-div], [data-chronoa-zero-mb], [data-chronoa-clone-id]")
+        .forEach((el) => {
+          el.removeAttribute("data-chronoa-explicit-spacer");
+          el.removeAttribute("data-chronoa-from-div");
+          el.removeAttribute("data-chronoa-zero-mb");
+          el.removeAttribute("data-chronoa-clone-id");
+        });
+    }
 
     return doc.body.innerHTML;
   } catch {
@@ -449,6 +742,7 @@ function DistractionFreeEditorInner({
   initialContent,
   isEditable = true,
   onSave,
+  onLiveChange,
   noteType = "notes",
   entryDate,
   isSandbox = false,
@@ -469,6 +763,9 @@ function DistractionFreeEditorInner({
   const [mounted, setMounted] = useState(false);
   const [saveStatus, setSaveStatus] = useState("Saved");
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const liveThrottleTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const lastLiveSentAtRef = useRef(0);
+  const firstDirtyAtRef = useRef(0);
   const isUnmountedRef = useRef(false);
   const isDirtyRef = useRef(false);
   const lastAppliedPropContentRef = useRef<string>(initialContent || "<p></p>");
@@ -486,6 +783,7 @@ function DistractionFreeEditorInner({
   const prevClosingMobileRef = useRef(false);
 
   const onSaveRef = useRef(onSave);
+  const onLiveChangeRef = useRef(onLiveChange);
   const noteTypeRef = useRef(noteType);
   const editorStateKeyRef = useRef(editorStateKey);
   const isSandboxRef = useRef(isSandbox);
@@ -503,6 +801,10 @@ function DistractionFreeEditorInner({
   useEffect(() => {
     onSaveRef.current = onSave;
   }, [onSave]);
+
+  useEffect(() => {
+    onLiveChangeRef.current = onLiveChange;
+  }, [onLiveChange]);
 
   useEffect(() => {
     noteTypeRef.current = noteType;
@@ -593,7 +895,7 @@ function DistractionFreeEditorInner({
 
   // ── Core Scroll Engine: Flawless Margin Management ─────────────────────────
   const ensureCursorVisible = useCallback((ed: ReturnType<typeof useEditor>) => {
-    if (!ed || isRestoringStateRef.current) return;
+    if (!ed || !ed.isFocused || isRestoringStateRef.current) return;
 
     // Do not interfere while the user holds a finger/mouse down
     if (isPointerDownRef.current) return;
@@ -681,7 +983,41 @@ function DistractionFreeEditorInner({
     content: initialContent,
     editorProps: {
       clipboardTextSerializer: (slice) => {
-        return slice.content.textBetween(0, slice.content.size, "\n");
+        return slice.content.textBetween(0, slice.content.size, "\n", (node) =>
+          node.type.name === "hardBreak" ? "\n" : ""
+        );
+      },
+      // Preserve single and consecutive blank lines when pasting plain text
+      clipboardTextParser: (text, $context, _plain, view) => {
+        const normalized = text.replace(/\r\n?/g, "\n");
+        const { schema } = view.state;
+
+        if ($context.parent.type.spec.code) {
+          return new Slice(
+            normalized ? Fragment.from(schema.text(normalized)) : Fragment.empty,
+            0,
+            0
+          );
+        }
+
+        const hasContent = normalized.replace(/\n/g, "").length > 0;
+        const trimmed = hasContent ? normalized.replace(/^\n+|\n+$/g, "") : normalized;
+        const lines = trimmed.split("\n");
+
+        const marks = $context.marks();
+        const serializer = PMDOMSerializer.fromSchema(schema);
+        const dom = document.createElement("div");
+
+        lines.forEach((line) => {
+          const p = document.createElement("p");
+          if (line.length > 0) {
+            p.appendChild(serializer.serializeNode(schema.text(line, marks)));
+          }
+          dom.appendChild(p);
+        });
+
+        const parser = view.someProp("clipboardParser") || PMDOMParser.fromSchema(schema);
+        return parser.parseSlice(dom, { preserveWhitespace: true, context: $context });
       },
       transformPastedHTML: sanitizePastedHTML,
       attributes: {
@@ -728,10 +1064,16 @@ function DistractionFreeEditorInner({
         to: ed.state.selection.to,
       };
 
+      if (liveThrottleTimeoutRef.current) {
+        clearTimeout(liveThrottleTimeoutRef.current);
+        liveThrottleTimeoutRef.current = null;
+      }
+
       // Flush pending debounced edits immediately when leaving the editor or switching windows
       if (saveTimeoutRef.current && isEditableRef.current && !ed.isDestroyed) {
         clearTimeout(saveTimeoutRef.current);
         saveTimeoutRef.current = null;
+        firstDirtyAtRef.current = 0;
         const html = ed.getHTML();
         isDirtyRef.current = false;
         lastAppliedPropContentRef.current = html;
@@ -759,17 +1101,44 @@ function DistractionFreeEditorInner({
     },
     onUpdate: ({ editor: ed }) => {
       if (!isEditableRef.current) return;
-      lastTypeTimeRef.current = Date.now();
+      const nowMs = Date.now();
+      lastTypeTimeRef.current = nowMs;
       isDirtyRef.current = true;
+      if (firstDirtyAtRef.current === 0) {
+        firstDirtyAtRef.current = nowMs;
+      }
       latestSelectionRef.current = {
         from: ed.state.selection.from,
         to: ed.state.selection.to,
       };
 
+      // Broadcast live changes at ~150ms cadence so other devices mirror typing as you write
+      if (onLiveChangeRef.current && !isSandboxRef.current) {
+        const elapsedSinceLive = nowMs - lastLiveSentAtRef.current;
+        if (elapsedSinceLive >= 150) {
+          if (liveThrottleTimeoutRef.current) {
+            clearTimeout(liveThrottleTimeoutRef.current);
+            liveThrottleTimeoutRef.current = null;
+          }
+          lastLiveSentAtRef.current = nowMs;
+          onLiveChangeRef.current(ed.getHTML(), noteTypeRef.current);
+        } else if (!liveThrottleTimeoutRef.current) {
+          liveThrottleTimeoutRef.current = setTimeout(() => {
+            liveThrottleTimeoutRef.current = null;
+            if (!ed.isDestroyed && isEditableRef.current) {
+              lastLiveSentAtRef.current = Date.now();
+              onLiveChangeRef.current?.(ed.getHTML(), noteTypeRef.current);
+            }
+          }, 150 - elapsedSinceLive);
+        }
+      }
+
       setSaveStatus("Saving...");
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = setTimeout(() => {
+
+      const commitSave = () => {
         saveTimeoutRef.current = null;
+        firstDirtyAtRef.current = 0;
         const html = ed.getHTML();
         isDirtyRef.current = false;
         lastAppliedPropContentRef.current = html;
@@ -777,7 +1146,13 @@ function DistractionFreeEditorInner({
         if (!isUnmountedRef.current) {
           setSaveStatus("Saved");
         }
-      }, 600);
+      };
+
+      if (nowMs - firstDirtyAtRef.current >= 900) {
+        commitSave();
+      } else {
+        saveTimeoutRef.current = setTimeout(commitSave, 350);
+      }
 
       ensureCursorVisibleRef.current(ed);
     },
@@ -785,9 +1160,14 @@ function DistractionFreeEditorInner({
   });
 
   const flushPendingSave = useCallback(() => {
+    if (liveThrottleTimeoutRef.current) {
+      clearTimeout(liveThrottleTimeoutRef.current);
+      liveThrottleTimeoutRef.current = null;
+    }
     if (saveTimeoutRef.current && editor && !editor.isDestroyed && isEditableRef.current) {
       clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = null;
+      firstDirtyAtRef.current = 0;
       const html = editor.getHTML();
       isDirtyRef.current = false;
       lastAppliedPropContentRef.current = html;

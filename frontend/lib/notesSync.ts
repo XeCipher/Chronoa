@@ -33,20 +33,27 @@ const keepaliveDispatchedNonces = new Set<string>();
 export const createSyncNonce = () =>
   `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+const updateCachedAuth = (session: {
+  user?: { id: string } | null;
+  access_token?: string | null;
+  expires_at?: number | null;
+} | null) => {
+  if (!session?.user || !session.access_token) return;
+  cachedAuth = {
+    userId: session.user.id,
+    accessToken: session.access_token,
+    expiresAtMs: session.expires_at
+      ? session.expires_at * 1000
+      : Date.now() + 30 * 60 * 1000,
+  };
+};
+
 const ensureAuthCache = () => {
   if (typeof window === "undefined" || authListenerInitialized) return;
   authListenerInitialized = true;
 
   supabase.auth.getSession().then(({ data: { session } }) => {
-    if (session?.user && session.access_token) {
-      cachedAuth = {
-        userId: session.user.id,
-        accessToken: session.access_token,
-        expiresAtMs: session.expires_at
-          ? session.expires_at * 1000
-          : Date.now() + 30 * 60 * 1000,
-      };
-    }
+    updateCachedAuth(session);
   });
 
   supabase.auth.onAuthStateChange((event, session) => {
@@ -54,13 +61,8 @@ const ensureAuthCache = () => {
       cachedAuth = null;
       return;
     }
-    cachedAuth = {
-      userId: session.user.id,
-      accessToken: session.access_token,
-      expiresAtMs: session.expires_at
-        ? session.expires_at * 1000
-        : Date.now() + 30 * 60 * 1000,
-    };
+    updateCachedAuth(session);
+    supabase.realtime.setAuth(session.access_token);
   });
 };
 
@@ -140,6 +142,16 @@ export const removeNotesFromOfflineQueue = (ids: string[]) => {
   }
 };
 
+const refreshAndSyncRealtimeAuth = async () => {
+  const { data, error } = await supabase.auth.refreshSession();
+  if (!error && data.session?.access_token) {
+    updateCachedAuth(data.session);
+    supabase.realtime.setAuth(data.session.access_token);
+    return data.session.user || null;
+  }
+  return null;
+};
+
 const resolveAuthenticatedUser = async () => {
   ensureAuthCache();
 
@@ -148,13 +160,15 @@ const resolveAuthenticatedUser = async () => {
   } = await supabase.auth.getSession();
 
   if (session?.user && session.access_token) {
-    cachedAuth = {
-      userId: session.user.id,
-      accessToken: session.access_token,
-      expiresAtMs: session.expires_at
-        ? session.expires_at * 1000
-        : Date.now() + 30 * 60 * 1000,
-    };
+    updateCachedAuth(session);
+    const expiresAtMs = session.expires_at ? session.expires_at * 1000 : cachedAuth?.expiresAtMs || 0;
+
+    // Proactively refresh before sending writes if the token is expired or close to expiry
+    if (expiresAtMs > 0 && Date.now() > expiresAtMs - 60000) {
+      const refreshedUser = await refreshAndSyncRealtimeAuth();
+      if (refreshedUser) return refreshedUser;
+    }
+
     return session.user;
   }
 
@@ -174,6 +188,134 @@ const isAuthError = (err: any): boolean => {
     msg.includes("expired") ||
     msg.includes("unauthorized")
   );
+};
+
+const syncSingleQueueItem = async (
+  item: OfflineQueueItem,
+  userId: string
+): Promise<{ ok: boolean; error?: any }> => {
+  // If a prior unload fired a keepalive request, avoid overwriting newer server edits
+  if (item.mayHaveSentKeepalive) {
+    if (item.type === "notes") {
+      const { data: serverRow, error: checkErr } = await supabase
+        .from("notes")
+        .select("id, updated_at, title, content")
+        .eq("id", item.id)
+        .eq("user_id", userId)
+        .maybeSingle();
+
+      if (!checkErr && serverRow) {
+        const sameContent = (serverRow.content ?? "") === (item.content ?? "");
+        const sameTitle = item.title === undefined || serverRow.title === item.title;
+        const serverUpdatedMs = serverRow.updated_at
+          ? new Date(serverRow.updated_at).getTime()
+          : 0;
+        const itemUpdatedMs = new Date(item.updated_at).getTime();
+
+        if ((sameContent && sameTitle) || serverUpdatedMs > itemUpdatedMs) {
+          return { ok: true };
+        }
+      }
+    } else {
+      const { data: serverRow, error: checkErr } = await supabase
+        .from("journal_entries")
+        .select("entry_date, updated_at, content, deleted_at")
+        .eq("entry_date", item.id)
+        .eq("user_id", userId)
+        .maybeSingle();
+
+      if (!checkErr && serverRow && !serverRow.deleted_at) {
+        const sameContent = (serverRow.content ?? "") === (item.content ?? "");
+        const serverUpdatedMs = serverRow.updated_at
+          ? new Date(serverRow.updated_at).getTime()
+          : 0;
+        const itemUpdatedMs = new Date(item.updated_at).getTime();
+
+        if (sameContent || serverUpdatedMs > itemUpdatedMs) {
+          return { ok: true };
+        }
+      }
+    }
+  }
+
+  if (item.type === "notes") {
+    if (item.isNew) {
+      const { error } = await supabase.from("notes").upsert(
+        {
+          id: item.id,
+          user_id: userId,
+          title: item.title ?? "New Note",
+          content: item.content ?? "<p></p>",
+          folder_id: item.folder_id ?? null,
+          updated_at: item.updated_at,
+        },
+        { onConflict: "id" }
+      );
+      return error ? { ok: false, error } : { ok: true };
+    }
+
+    const payload: Record<string, any> = {
+      content: item.content,
+      updated_at: item.updated_at,
+    };
+    if (item.title !== undefined) payload.title = item.title;
+    if (item.folder_id !== undefined) payload.folder_id = item.folder_id;
+
+    const { data, error } = await supabase
+      .from("notes")
+      .update(payload)
+      .eq("id", item.id)
+      .eq("user_id", userId)
+      .select("id");
+
+    if (error) {
+      return { ok: false, error };
+    }
+
+    if (data && data.length === 0) {
+      const { error: upsertErr } = await supabase.from("notes").upsert(
+        {
+          id: item.id,
+          user_id: userId,
+          title: item.title ?? "New Note",
+          content: item.content ?? "<p></p>",
+          folder_id: item.folder_id ?? null,
+          updated_at: item.updated_at,
+        },
+        { onConflict: "id" }
+      );
+      return upsertErr ? { ok: false, error: upsertErr } : { ok: true };
+    }
+
+    return { ok: true };
+  }
+
+  const { data, error } = await supabase
+    .from("journal_entries")
+    .update({
+      content: item.content,
+      updated_at: item.updated_at,
+      deleted_at: null,
+    })
+    .eq("entry_date", item.id)
+    .eq("user_id", userId)
+    .select("entry_date");
+
+  if (error) {
+    return { ok: false, error };
+  }
+
+  if (data && data.length === 0) {
+    const { error: insertError } = await supabase.from("journal_entries").insert({
+      user_id: userId,
+      entry_date: item.id,
+      content: item.content,
+      updated_at: item.updated_at,
+    });
+    return insertError ? { ok: false, error: insertError } : { ok: true };
+  }
+
+  return { ok: true };
 };
 
 export const syncOfflineNotesQueue = async (): Promise<{
@@ -226,163 +368,20 @@ export const syncOfflineNotesQueue = async (): Promise<{
         const itemToken = item.syncNonce || item.updated_at;
 
         try {
-          // If an earlier pagehide/beforeunload fired a keepalive request, verify server state before overwriting
-          if (item.mayHaveSentKeepalive) {
-            if (item.type === "notes") {
-              const { data: serverRow, error: checkErr } = await supabase
-                .from("notes")
-                .select("id, updated_at, title, content")
-                .eq("id", item.id)
-                .eq("user_id", user.id)
-                .maybeSingle();
+          let result = await syncSingleQueueItem(item, user.id);
 
-              if (!checkErr && serverRow) {
-                const sameContent = (serverRow.content ?? "") === (item.content ?? "");
-                const sameTitle =
-                  item.title === undefined || serverRow.title === item.title;
-                const serverUpdatedMs = serverRow.updated_at
-                  ? new Date(serverRow.updated_at).getTime()
-                  : 0;
-                const itemUpdatedMs = new Date(item.updated_at).getTime();
-
-                if ((sameContent && sameTitle) || serverUpdatedMs > itemUpdatedMs) {
-                  syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                  recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                  continue;
-                }
-              }
-            } else {
-              const { data: serverRow, error: checkErr } = await supabase
-                .from("journal_entries")
-                .select("entry_date, updated_at, content, deleted_at")
-                .eq("entry_date", item.id)
-                .eq("user_id", user.id)
-                .maybeSingle();
-
-              if (!checkErr && serverRow && !serverRow.deleted_at) {
-                const sameContent = (serverRow.content ?? "") === (item.content ?? "");
-                const serverUpdatedMs = serverRow.updated_at
-                  ? new Date(serverRow.updated_at).getTime()
-                  : 0;
-                const itemUpdatedMs = new Date(item.updated_at).getTime();
-
-                if (sameContent || serverUpdatedMs > itemUpdatedMs) {
-                  syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                  recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                  continue;
-                }
-              }
-            }
+          if (!result.ok && isAuthError(result.error) && !triedTokenRefresh) {
+            triedTokenRefresh = true;
+            await refreshAndSyncRealtimeAuth();
+            result = await syncSingleQueueItem(item, user.id);
           }
 
-          if (item.type === "notes") {
-            if (item.isNew) {
-              const { error } = await supabase.from("notes").upsert(
-                {
-                  id: item.id,
-                  user_id: user.id,
-                  title: item.title ?? "New Note",
-                  content: item.content ?? "<p></p>",
-                  folder_id: item.folder_id ?? null,
-                  updated_at: item.updated_at,
-                },
-                { onConflict: "id" }
-              );
-
-              if (!error) {
-                syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                syncedAny = true;
-              } else {
-                hadFailures = true;
-                if (isAuthError(error) && !triedTokenRefresh) {
-                  triedTokenRefresh = true;
-                  await supabase.auth.refreshSession();
-                }
-              }
-            } else {
-              const payload: Record<string, any> = {
-                content: item.content,
-                updated_at: item.updated_at,
-              };
-              if (item.title !== undefined) payload.title = item.title;
-              if (item.folder_id !== undefined) payload.folder_id = item.folder_id;
-
-              const { data, error } = await supabase
-                .from("notes")
-                .update(payload)
-                .eq("id", item.id)
-                .eq("user_id", user.id)
-                .select("id");
-
-              if (!error && data && data.length === 0) {
-                const { error: upsertErr } = await supabase.from("notes").upsert(
-                  {
-                    id: item.id,
-                    user_id: user.id,
-                    title: item.title ?? "New Note",
-                    content: item.content ?? "<p></p>",
-                    folder_id: item.folder_id ?? null,
-                    updated_at: item.updated_at,
-                  },
-                  { onConflict: "id" }
-                );
-                if (!upsertErr) {
-                  syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                  recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                  syncedAny = true;
-                } else {
-                  hadFailures = true;
-                }
-              } else if (!error) {
-                syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                syncedAny = true;
-              } else {
-                hadFailures = true;
-                if (isAuthError(error) && !triedTokenRefresh) {
-                  triedTokenRefresh = true;
-                  await supabase.auth.refreshSession();
-                }
-              }
-            }
+          if (result.ok) {
+            syncedTokens.set(`${item.type}:${item.id}`, itemToken);
+            recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
+            syncedAny = true;
           } else {
-            const { data, error } = await supabase
-              .from("journal_entries")
-              .update({
-                content: item.content,
-                updated_at: item.updated_at,
-                deleted_at: null,
-              })
-              .eq("entry_date", item.id)
-              .eq("user_id", user.id)
-              .select("entry_date");
-
-            if (!error && data && data.length === 0) {
-              const { error: insertError } = await supabase.from("journal_entries").insert({
-                user_id: user.id,
-                entry_date: item.id,
-                content: item.content,
-                updated_at: item.updated_at,
-              });
-              if (!insertError) {
-                syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-                recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-                syncedAny = true;
-              } else {
-                hadFailures = true;
-              }
-            } else if (!error) {
-              syncedTokens.set(`${item.type}:${item.id}`, itemToken);
-              recentlySyncedAt.set(`${item.type}:${item.id}`, Date.now());
-              syncedAny = true;
-            } else {
-              hadFailures = true;
-              if (isAuthError(error) && !triedTokenRefresh) {
-                triedTokenRefresh = true;
-                await supabase.auth.refreshSession();
-              }
-            }
+            hadFailures = true;
           }
         } catch {
           hadFailures = true;

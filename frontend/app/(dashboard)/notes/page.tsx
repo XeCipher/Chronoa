@@ -5,6 +5,7 @@ import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import React from "react";
 import { supabase } from "@/lib/supabase";
 import {
+  createSyncNonce,
   enqueueOfflineNoteChange,
   removeFromOfflineQueue,
   removeNotesFromOfflineQueue,
@@ -195,6 +196,9 @@ export default function NotesPage() {
   const hasRestoredLibScrollRef = useRef(false);
   const isCreatingNoteRef = useRef(false);
   const titleSaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const titleBroadcastTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lastTitleBroadcastAtRef = useRef<number>(0);
+  const titleFirstDirtyAtRef = useRef<number>(0);
   const pendingTitleEditRef = useRef<{ id: string; title: string } | null>(null);
   const editTitleRef = useRef(editTitle);
   const selectedIdRef = useRef(selectedId);
@@ -202,6 +206,14 @@ export default function NotesPage() {
   const hydrateTimerRef = useRef<NodeJS.Timeout | null>(null);
   const titleTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const scrollContainerTouchRef = useRef<{ x: number; y: number; time: number } | null>(null);
+
+  // Realtime Broadcast & Channel Refs
+  const clientTabIdRef = useRef<string>(createSyncNonce());
+  const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const realtimeSubscribedRef = useRef(false);
+  const realtimeUidRef = useRef<string | null>(null);
+  const liveBroadcastStateRef = useRef<Map<string, { updated_at: string; receivedAt: number }>>(new Map());
+  const fetchDataRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
 
   useEffect(() => {
     editTitleRef.current = editTitle;
@@ -238,6 +250,20 @@ export default function NotesPage() {
   useEffect(() => {
     return () => clearTransitionTimers();
   }, [clearTransitionTimers]);
+
+  const broadcastSync = useCallback((event: string, payload: Record<string, any>) => {
+    const ch = realtimeChannelRef.current;
+    if (!ch || !realtimeSubscribedRef.current) return;
+    ch.send({
+      type: "broadcast",
+      event,
+      payload: {
+        ...payload,
+        senderId: clientTabIdRef.current,
+        sentAt: Date.now(),
+      },
+    }).catch(() => {});
+  }, []);
 
   const prevNotesTab = useRef(notesTab);
   useEffect(() => {
@@ -381,42 +407,63 @@ export default function NotesPage() {
     return () => window.removeEventListener("chronoa-reset-tab", handleReset);
   }, [resetNotesWorkspace, setNotesListVisible, setJournalListVisible, setMobileNoteOpen, clearTransitionTimers]);
 
-  const commitNoteTitle = useCallback((rawTitle: string, targetId: string | null) => {
-    if (!targetId) return;
-    const existingNote = notesRef.current.find((n) => n.id === targetId);
-    if (!existingNote) return;
+  const commitNoteTitle = useCallback(
+    (rawTitle: string, targetId: string | null) => {
+      if (!targetId) return;
+      const existingNote = notesRef.current.find((n) => n.id === targetId);
+      if (!existingNote) return;
 
-    const t = rawTitle.trim() || "Untitled";
-    const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === targetId);
-    if (existingNote.title === t && (!queued || queued.title === t)) return;
+      const t = rawTitle.trim() || "Untitled";
+      const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === targetId);
+      if (existingNote.title === t && (!queued || queued.title === t)) return;
 
-    const updatedNow = new Date().toISOString();
-    setNotes((prev) => {
-      const next = prev.map((n) => (n.id === targetId ? { ...n, title: t, updated_at: updatedNow } : n));
-      localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
-      return next;
-    });
+      const updatedNow = new Date().toISOString();
+      setNotes((prev) => {
+        const next = prev.map((n) => (n.id === targetId ? { ...n, title: t, updated_at: updatedNow } : n));
+        localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
+        return next;
+      });
 
-    // Read any un-synced content/folder already queued in the same tick so we don't clobber it
-    enqueueOfflineNoteChange({
-      type: "notes",
-      id: targetId,
-      content: queued ? queued.content : existingNote.content || "<p></p>",
-      title: t,
-      folder_id:
-        queued && queued.folder_id !== undefined
-          ? queued.folder_id
-          : existingNote.folder_id ?? null,
-      updated_at: updatedNow,
-    });
-    syncOfflineNotesQueue();
-  }, []);
+      broadcastSync("note-upsert", {
+        note: {
+          id: targetId,
+          user_id: existingNote.user_id || userIdRef.current,
+          title: t,
+          folder_id:
+            queued && queued.folder_id !== undefined
+              ? queued.folder_id
+              : existingNote.folder_id ?? null,
+          updated_at: updatedNow,
+        },
+      });
+
+      // Read any un-synced content/folder already queued in the same tick so we don't clobber it
+      enqueueOfflineNoteChange({
+        type: "notes",
+        id: targetId,
+        content: queued ? queued.content : existingNote.content || "<p></p>",
+        title: t,
+        folder_id:
+          queued && queued.folder_id !== undefined
+            ? queued.folder_id
+            : existingNote.folder_id ?? null,
+        updated_at: updatedNow,
+      });
+      syncOfflineNotesQueue();
+    },
+    [broadcastSync]
+  );
 
   const flushPendingTitleSave = useCallback(() => {
+    if (titleBroadcastTimerRef.current) {
+      clearTimeout(titleBroadcastTimerRef.current);
+      titleBroadcastTimerRef.current = null;
+    }
     if (titleSaveTimeoutRef.current) {
       clearTimeout(titleSaveTimeoutRef.current);
       titleSaveTimeoutRef.current = null;
     }
+    titleFirstDirtyAtRef.current = 0;
     const pending = pendingTitleEditRef.current;
     if (pending) {
       pendingTitleEditRef.current = null;
@@ -425,10 +472,15 @@ export default function NotesPage() {
   }, [commitNoteTitle]);
 
   const updateNoteTitle = useCallback(() => {
+    if (titleBroadcastTimerRef.current) {
+      clearTimeout(titleBroadcastTimerRef.current);
+      titleBroadcastTimerRef.current = null;
+    }
     if (titleSaveTimeoutRef.current) {
       clearTimeout(titleSaveTimeoutRef.current);
       titleSaveTimeoutRef.current = null;
     }
+    titleFirstDirtyAtRef.current = 0;
     pendingTitleEditRef.current = null;
     commitNoteTitle(editTitleRef.current, selectedIdRef.current);
   }, [commitNoteTitle]);
@@ -628,6 +680,13 @@ export default function NotesPage() {
       const remainingQueue = readOfflineQueue();
       let needsFollowUpSync = false;
 
+      // Expire stale broadcast markers after 8s so DB state eventually remains authoritative
+      liveBroadcastStateRef.current.forEach((meta, key) => {
+        if (Date.now() - meta.receivedAt > 8000) {
+          liveBroadcastStateRef.current.delete(key);
+        }
+      });
+
       if (!nData.error && nData.data) {
         let newNotes = nData.data;
         const pendingNoteItems = remainingQueue.filter((q) => q.type === "notes");
@@ -646,15 +705,19 @@ export default function NotesPage() {
             };
           }
 
-          // Guard against a local edit that finished syncing while this SELECT was in flight
-          if (getRecentlySyncedAt("notes", n.id) >= queryStartedAt) {
+          const liveMeta = liveBroadcastStateRef.current.get(`notes:${n.id}`);
+          const recentLocalSync = getRecentlySyncedAt("notes", n.id) >= queryStartedAt;
+          if (liveMeta || recentLocalSync) {
             const localCopy = notesRef.current.find((ln) => ln.id === n.id);
             if (localCopy) {
-              needsFollowUpSync = true;
               const localMs = new Date(localCopy.updated_at || 0).getTime();
               const serverMs = new Date(n.updated_at || 0).getTime();
-              if (localMs >= serverMs) {
+              if (localMs > serverMs) {
+                if (recentLocalSync) needsFollowUpSync = true;
                 return localCopy;
+              }
+              if (liveMeta && serverMs >= new Date(liveMeta.updated_at).getTime()) {
+                liveBroadcastStateRef.current.delete(`notes:${n.id}`);
               }
             }
           }
@@ -664,6 +727,7 @@ export default function NotesPage() {
 
         pendingNoteItems.forEach((p) => {
           if (p.isNew && !seenNoteIds.has(p.id) && !trashedIds.has(p.id)) {
+            seenNoteIds.add(p.id);
             newNotes.unshift({
               id: p.id,
               user_id: uid,
@@ -673,6 +737,17 @@ export default function NotesPage() {
               updated_at: p.updated_at,
               deleted_at: null,
             });
+          }
+        });
+
+        liveBroadcastStateRef.current.forEach((meta, key) => {
+          if (!key.startsWith("notes:")) return;
+          const noteId = key.slice(6);
+          if (seenNoteIds.has(noteId) || trashedIds.has(noteId)) return;
+          const localCopy = notesRef.current.find((ln) => ln.id === noteId);
+          if (localCopy && Date.now() - meta.receivedAt <= 8000) {
+            seenNoteIds.add(noteId);
+            newNotes.unshift(localCopy);
           }
         });
 
@@ -692,6 +767,7 @@ export default function NotesPage() {
           if (j.entry_date === todayStr) return false;
           if (remainingQueue.some((q) => q.type === "journal" && q.id === j.entry_date)) return false;
           if (getRecentlySyncedAt("journal", j.entry_date) >= queryStartedAt) return false;
+          if (liveBroadcastStateRef.current.has(`journal:${j.entry_date}`)) return false;
           const plain = (j.content || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, "").trim();
           return plain === "";
         });
@@ -715,18 +791,35 @@ export default function NotesPage() {
         }
 
         jList = jList.map((j: any) => {
-          if (getRecentlySyncedAt("journal", j.entry_date) >= queryStartedAt) {
+          const liveMeta = liveBroadcastStateRef.current.get(`journal:${j.entry_date}`);
+          const recentLocalSync = getRecentlySyncedAt("journal", j.entry_date) >= queryStartedAt;
+          if (liveMeta || recentLocalSync) {
             const localCopy = journalsRef.current.find((lj) => lj.entry_date === j.entry_date);
             if (localCopy) {
-              needsFollowUpSync = true;
               const localMs = new Date(localCopy.updated_at || 0).getTime();
               const serverMs = new Date(j.updated_at || 0).getTime();
-              if (localMs >= serverMs) {
+              if (localMs > serverMs) {
+                if (recentLocalSync) needsFollowUpSync = true;
                 return localCopy;
+              }
+              if (liveMeta && serverMs >= new Date(liveMeta.updated_at).getTime()) {
+                liveBroadcastStateRef.current.delete(`journal:${j.entry_date}`);
               }
             }
           }
           return j;
+        });
+
+        const seenDates = new Set(jList.map((j: any) => j.entry_date));
+        liveBroadcastStateRef.current.forEach((meta, key) => {
+          if (!key.startsWith("journal:")) return;
+          const entryDate = key.slice(8);
+          if (seenDates.has(entryDate)) return;
+          const localCopy = journalsRef.current.find((lj) => lj.entry_date === entryDate);
+          if (localCopy && Date.now() - meta.receivedAt <= 8000) {
+            seenDates.add(entryDate);
+            jList.unshift(localCopy);
+          }
         });
 
         if (!jList.some((j: any) => j.entry_date === todayStr)) {
@@ -765,6 +858,10 @@ export default function NotesPage() {
   );
 
   useEffect(() => {
+    fetchDataRef.current = fetchData;
+  }, [fetchData]);
+
+  useEffect(() => {
     if (prevPathnameRef.current !== null && pathname === "/notes") {
       fetchData(true);
     }
@@ -772,11 +869,256 @@ export default function NotesPage() {
   }, [pathname, fetchData]);
 
   useEffect(() => {
-    fetchData(true);
+    let isMounted = true;
+    let hasSubscribedOnce = false;
+    let reconnectTimer: NodeJS.Timeout | null = null;
+    let setupInFlight = false;
+
+    const handleRemoteNoteUpsert = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current || !payload.note?.id) return;
+      const incoming = payload.note;
+
+      const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === incoming.id);
+      if (queued) {
+        const queuedMs = new Date(queued.updated_at || 0).getTime();
+        const incomingMs = new Date(incoming.updated_at || 0).getTime();
+        if (queuedMs >= incomingMs) return;
+      }
+
+      liveBroadcastStateRef.current.set(`notes:${incoming.id}`, {
+        updated_at: incoming.updated_at || new Date().toISOString(),
+        receivedAt: Date.now(),
+      });
+
+      setNotes((prev) => {
+        const idx = prev.findIndex((n) => n.id === incoming.id);
+        if (idx >= 0) {
+          const existing = prev[idx];
+          const existingMs = new Date(existing.updated_at || 0).getTime();
+          const incomingMs = new Date(incoming.updated_at || 0).getTime();
+          if (existingMs > incomingMs) return prev;
+
+          const allowTitleUpdate =
+            incoming.title !== undefined && pendingTitleEditRef.current?.id !== incoming.id;
+
+          const merged = {
+            ...existing,
+            ...(allowTitleUpdate ? { title: incoming.title } : {}),
+            ...(incoming.content !== undefined ? { content: incoming.content } : {}),
+            ...(incoming.folder_id !== undefined ? { folder_id: incoming.folder_id } : {}),
+            updated_at: incoming.updated_at || existing.updated_at,
+          };
+          const next = [...prev];
+          next[idx] = merged;
+          next.sort((a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime());
+          return next;
+        }
+
+        const created = {
+          id: incoming.id,
+          user_id: incoming.user_id || userIdRef.current,
+          title: incoming.title ?? "New Note",
+          content: incoming.content ?? "<p></p>",
+          folder_id: incoming.folder_id ?? null,
+          updated_at: incoming.updated_at || new Date().toISOString(),
+          deleted_at: null,
+        };
+        return [created, ...prev];
+      });
+    };
+
+    const handleRemoteJournalUpsert = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current || !payload.journal?.entry_date) return;
+      const incoming = payload.journal;
+
+      const queued = readOfflineQueue().find((q) => q.type === "journal" && q.id === incoming.entry_date);
+      if (queued) {
+        const queuedMs = new Date(queued.updated_at || 0).getTime();
+        const incomingMs = new Date(incoming.updated_at || 0).getTime();
+        if (queuedMs >= incomingMs) return;
+      }
+
+      liveBroadcastStateRef.current.set(`journal:${incoming.entry_date}`, {
+        updated_at: incoming.updated_at || new Date().toISOString(),
+        receivedAt: Date.now(),
+      });
+
+      setJournals((prev) => {
+        const idx = prev.findIndex((j) => j.entry_date === incoming.entry_date);
+        if (idx >= 0) {
+          const existing = prev[idx];
+          const existingMs = new Date(existing.updated_at || 0).getTime();
+          const incomingMs = new Date(incoming.updated_at || 0).getTime();
+          if (existingMs > incomingMs) return prev;
+
+          const next = [...prev];
+          next[idx] = {
+            ...existing,
+            content: incoming.content ?? existing.content,
+            updated_at: incoming.updated_at || existing.updated_at,
+          };
+          return next;
+        }
+
+        const next = [
+          {
+            entry_date: incoming.entry_date,
+            content: incoming.content ?? "<p></p>",
+            updated_at: incoming.updated_at || new Date().toISOString(),
+          },
+          ...prev,
+        ];
+        next.sort((a, b) => new Date(b.entry_date).getTime() - new Date(a.entry_date).getTime());
+        return next;
+      });
+    };
+
+    const handleRemoteItemTrashed = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current || !payload.id) return;
+      const { id, isJournal, deleted_at } = payload;
+
+      if (isJournal) {
+        liveBroadcastStateRef.current.delete(`journal:${id}`);
+        const existing = journalsRef.current.find((j) => j.entry_date === id);
+        setJournals((prev) => prev.filter((j) => j.entry_date !== id));
+        if (existing) {
+          setTrash((prev) => {
+            if (prev.some((t) => t.isJournal && t.entry_date === id)) return prev;
+            return [{ ...existing, deleted_at, isJournal: true }, ...prev];
+          });
+        }
+      } else {
+        liveBroadcastStateRef.current.delete(`notes:${id}`);
+        const existing = notesRef.current.find((n) => n.id === id);
+        setNotes((prev) => prev.filter((n) => n.id !== id));
+        if (existing) {
+          setTrash((prev) => {
+            if (prev.some((t) => !t.isJournal && t.id === id)) return prev;
+            return [{ ...existing, deleted_at, isJournal: false }, ...prev];
+          });
+        }
+      }
+    };
+
+    const handleRemoteItemRestored = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current || !payload.item) return;
+      const { item } = payload;
+      const id = item.entry_date || item.id;
+
+      setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== id));
+      if (item.isJournal) {
+        setJournals((prev) => {
+          if (prev.some((j) => j.entry_date === id)) return prev;
+          return [{ ...item, deleted_at: null }, ...prev].sort(
+            (a, b) => new Date(b.entry_date).getTime() - new Date(a.entry_date).getTime()
+          );
+        });
+      } else {
+        setNotes((prev) => {
+          if (prev.some((n) => n.id === id)) return prev;
+          return [{ ...item, deleted_at: null }, ...prev].sort(
+            (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime()
+          );
+        });
+      }
+    };
+
+    const handleRemoteItemDeleted = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current || !payload.id) return;
+      setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== payload.id));
+    };
+
+    const handleRemoteTrashEmptied = (payload: any) => {
+      if (!payload || payload.senderId === clientTabIdRef.current) return;
+      setTrash((prev) => prev.filter((t) => t.isJournal !== Boolean(payload.isJournal)));
+    };
+
+    const ensureRealtimeChannel = async (forceRecreate = false) => {
+      if (!isMounted || setupInFlight) return;
+      setupInFlight = true;
+
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        const uid = session?.user?.id || (await resolveUserId());
+        if (!isMounted || !uid) return;
+
+        if (session?.access_token) {
+          supabase.realtime.setAuth(session.access_token);
+        }
+
+        if (
+          !forceRecreate &&
+          realtimeChannelRef.current &&
+          realtimeUidRef.current === uid &&
+          realtimeSubscribedRef.current
+        ) {
+          return;
+        }
+
+        if (realtimeChannelRef.current) {
+          supabase.removeChannel(realtimeChannelRef.current);
+          realtimeChannelRef.current = null;
+          realtimeSubscribedRef.current = false;
+        }
+
+        realtimeUidRef.current = uid;
+        const channel = supabase
+          .channel(`notes_sync_${uid}`, {
+            config: { broadcast: { self: false } },
+          })
+          .on("broadcast", { event: "note-upsert" }, ({ payload }) => handleRemoteNoteUpsert(payload))
+          .on("broadcast", { event: "journal-upsert" }, ({ payload }) => handleRemoteJournalUpsert(payload))
+          .on("broadcast", { event: "item-trashed" }, ({ payload }) => handleRemoteItemTrashed(payload))
+          .on("broadcast", { event: "item-restored" }, ({ payload }) => handleRemoteItemRestored(payload))
+          .on("broadcast", { event: "item-deleted" }, ({ payload }) => handleRemoteItemDeleted(payload))
+          .on("broadcast", { event: "trash-emptied" }, ({ payload }) => handleRemoteTrashEmptied(payload))
+          .on("broadcast", { event: "folders-sync" }, ({ payload }) => {
+            if (payload?.senderId !== clientTabIdRef.current) fetchDataRef.current(true);
+          })
+          .on("postgres_changes", { event: "*", schema: "public", table: "notes" }, () => {
+            fetchDataRef.current(true);
+          })
+          .on("postgres_changes", { event: "*", schema: "public", table: "journal_entries" }, () => {
+            fetchDataRef.current(true);
+          })
+          .on("postgres_changes", { event: "*", schema: "public", table: "note_folders" }, () => {
+            fetchDataRef.current(true);
+          })
+          .subscribe((status) => {
+            if (!isMounted) return;
+            if (status === "SUBSCRIBED") {
+              realtimeSubscribedRef.current = true;
+              if (hasSubscribedOnce) {
+                fetchDataRef.current(true);
+              }
+              hasSubscribedOnce = true;
+            } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+              realtimeSubscribedRef.current = false;
+              if (reconnectTimer) clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(() => {
+                if (isMounted && navigator.onLine) {
+                  ensureRealtimeChannel(true);
+                  fetchDataRef.current(true);
+                }
+              }, 1500);
+            }
+          });
+
+        realtimeChannelRef.current = channel;
+      } finally {
+        setupInFlight = false;
+      }
+    };
+
+    fetchDataRef.current(true);
+    ensureRealtimeChannel(true);
 
     const handleOnline = async () => {
       await syncOfflineNotesQueue();
-      fetchData(true);
+      ensureRealtimeChannel(true);
+      fetchDataRef.current(true);
     };
 
     const handleVisibilityChange = () => {
@@ -784,21 +1126,28 @@ export default function NotesPage() {
         flushPendingTitleSave();
         syncOfflineNotesQueue();
       } else if (document.visibilityState === "visible") {
+        ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
-          fetchData(true);
+          fetchDataRef.current(true);
         }
       }
     };
 
     const handleFocus = () => {
-      if (document.visibilityState === "visible" && Date.now() - lastFetchRef.current > 400) {
-        fetchData(true);
+      if (document.visibilityState === "visible") {
+        ensureRealtimeChannel(false);
+        if (Date.now() - lastFetchRef.current > 400) {
+          fetchDataRef.current(true);
+        }
       }
     };
 
     const handlePageShow = () => {
-      if (document.visibilityState === "visible" && Date.now() - lastFetchRef.current > 400) {
-        fetchData(true);
+      if (document.visibilityState === "visible") {
+        ensureRealtimeChannel(false);
+        if (Date.now() - lastFetchRef.current > 400) {
+          fetchDataRef.current(true);
+        }
       }
     };
 
@@ -817,47 +1166,25 @@ export default function NotesPage() {
     // Gentle visible-tab sync fallback in case a mobile WebSocket silently disconnects
     const interval = setInterval(() => {
       if (document.visibilityState === "visible" && navigator.onLine) {
-        fetchData(false);
+        ensureRealtimeChannel(false);
+        fetchDataRef.current(false);
       }
     }, 10000);
 
-    let hasSubscribedOnce = false;
-    let reconnectFetchTimer: NodeJS.Timeout | null = null;
-    const channelName = `notes_realtime_${Math.random().toString(36).slice(2, 9)}`;
-    const channel = supabase
-      .channel(channelName)
-      .on("postgres_changes", { event: "*", schema: "public", table: "notes" }, () => {
-        fetchData(true);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "journal_entries" }, () => {
-        fetchData(true);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "note_folders" }, () => {
-        fetchData(true);
-      })
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          if (hasSubscribedOnce) {
-            fetchData(true);
-          }
-          hasSubscribedOnce = true;
-        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-          if (reconnectFetchTimer) clearTimeout(reconnectFetchTimer);
-          reconnectFetchTimer = setTimeout(() => {
-            fetchData(true);
-          }, 2000);
-        }
-      });
-
     const {
       data: { subscription: authSub },
-    } = supabase.auth.onAuthStateChange((event) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === "TOKEN_REFRESHED" || event === "SIGNED_IN") {
-        fetchData(true);
+        if (session?.access_token) {
+          supabase.realtime.setAuth(session.access_token);
+        }
+        ensureRealtimeChannel(!realtimeSubscribedRef.current);
+        fetchDataRef.current(true);
       }
     });
 
     return () => {
+      isMounted = false;
       flushPendingTitleSave();
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("focus", handleFocus);
@@ -866,11 +1193,15 @@ export default function NotesPage() {
       window.removeEventListener("beforeunload", handleUnload);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(interval);
-      if (reconnectFetchTimer) clearTimeout(reconnectFetchTimer);
-      supabase.removeChannel(channel);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (realtimeChannelRef.current) {
+        supabase.removeChannel(realtimeChannelRef.current);
+        realtimeChannelRef.current = null;
+      }
+      realtimeSubscribedRef.current = false;
       authSub.unsubscribe();
     };
-  }, [fetchData, flushPendingTitleSave]);
+  }, [flushPendingTitleSave, resolveUserId]);
 
   useEffect(() => {
     if (!loading) {
@@ -1025,6 +1356,7 @@ export default function NotesPage() {
 
         if (data) {
           setFolders((prev) => [...prev, data]);
+          broadcastSync("folders-sync", {});
         }
       },
     });
@@ -1044,6 +1376,7 @@ export default function NotesPage() {
         setFolders((prev) => prev.map((f) => (f.id === folder.id ? { ...f, name: trimmed } : f)));
         if (navigator.onLine) {
           await supabase.from("note_folders").update({ name: trimmed }).eq("id", folder.id);
+          broadcastSync("folders-sync", {});
         }
       },
     });
@@ -1088,10 +1421,15 @@ export default function NotesPage() {
 
         if (notesToDelete.includes(selectedId as string)) {
           if (pendingTitleEditRef.current && notesToDelete.includes(pendingTitleEditRef.current.id)) {
+            if (titleBroadcastTimerRef.current) {
+              clearTimeout(titleBroadcastTimerRef.current);
+              titleBroadcastTimerRef.current = null;
+            }
             if (titleSaveTimeoutRef.current) {
               clearTimeout(titleSaveTimeoutRef.current);
               titleSaveTimeoutRef.current = null;
             }
+            titleFirstDirtyAtRef.current = 0;
             pendingTitleEditRef.current = null;
           }
           setSelectedId(null);
@@ -1105,6 +1443,7 @@ export default function NotesPage() {
           await supabase.from("note_folders").delete().in("id", foldersToDelete);
         }
 
+        broadcastSync("folders-sync", {});
         fetchData(true);
       },
     });
@@ -1150,6 +1489,8 @@ export default function NotesPage() {
         isNew: true,
       });
 
+      broadcastSync("note-upsert", { note: optimisticNote });
+
       // Open immediately so the slide animation starts with zero network latency
       handleSelectItem(newId, true);
       syncOfflineNotesQueue();
@@ -1168,7 +1509,8 @@ export default function NotesPage() {
       return;
     }
 
-    const newJournal = { entry_date: dateStr, content: "<p></p>" };
+    const updatedNow = new Date().toISOString();
+    const newJournal = { entry_date: dateStr, content: "<p></p>", updated_at: updatedNow };
     setJournals((prev) => {
       const next = [...prev, newJournal].sort(
         (a, b) => new Date(b.entry_date).getTime() - new Date(a.entry_date).getTime()
@@ -1176,6 +1518,7 @@ export default function NotesPage() {
       localStorage.setItem("chronoa_cache_journals", JSON.stringify(next));
       return next;
     });
+    broadcastSync("journal-upsert", { journal: newJournal });
     handleSelectItem(dateStr, true);
     setShowCalendar(false);
 
@@ -1212,17 +1555,64 @@ export default function NotesPage() {
 
     const currNote = notesRef.current.find((n) => n.id === id);
     const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === id);
+    const resolvedTitle = queued?.title !== undefined ? queued.title : currNote?.title || "Untitled";
+
+    broadcastSync("note-upsert", {
+      note: {
+        id,
+        user_id: currNote?.user_id || userIdRef.current,
+        title: resolvedTitle,
+        folder_id: cleanFolderId,
+        updated_at: updatedNow,
+      },
+    });
 
     enqueueOfflineNoteChange({
       type: "notes",
       id,
       content: queued ? queued.content : currNote?.content || "<p></p>",
-      title: queued?.title !== undefined ? queued.title : currNote?.title || "Untitled",
+      title: resolvedTitle,
       folder_id: cleanFolderId,
       updated_at: updatedNow,
     });
     syncOfflineNotesQueue();
   };
+
+  const broadcastLiveContent = useCallback(
+    (html: string, id: string, explicitType?: "notes" | "journal") => {
+      if (!id || isTrashOpen) return;
+      const targetType: "notes" | "journal" = explicitType || (notesTab === "journal" ? "journal" : "notes");
+      const updatedNow = new Date().toISOString();
+
+      if (targetType === "notes") {
+        const currNote = notesRef.current.find((n) => n.id === id);
+        const titleForBroadcast =
+          pendingTitleEditRef.current?.id === id
+            ? pendingTitleEditRef.current.title.trim() || "Untitled"
+            : currNote?.title;
+
+        broadcastSync("note-upsert", {
+          note: {
+            id,
+            user_id: currNote?.user_id || userIdRef.current,
+            title: titleForBroadcast,
+            content: html,
+            folder_id: currNote?.folder_id ?? null,
+            updated_at: updatedNow,
+          },
+        });
+      } else {
+        broadcastSync("journal-upsert", {
+          journal: {
+            entry_date: id,
+            content: html,
+            updated_at: updatedNow,
+          },
+        });
+      }
+    },
+    [isTrashOpen, notesTab, broadcastSync]
+  );
 
   const saveContent = async (html: string, id: string, explicitType?: "notes" | "journal") => {
     if (!id || isTrashOpen) return;
@@ -1245,6 +1635,29 @@ export default function NotesPage() {
 
     const queued = readOfflineQueue().find((q) => q.type === targetType && q.id === id);
     const currNote = targetType === "notes" ? notesRef.current.find((n) => n.id === id) : undefined;
+    const resolvedTitle = queued?.title !== undefined ? queued.title : currNote?.title;
+    const resolvedFolderId = queued?.folder_id !== undefined ? queued.folder_id : currNote?.folder_id;
+
+    if (targetType === "notes") {
+      broadcastSync("note-upsert", {
+        note: {
+          id,
+          user_id: currNote?.user_id || userIdRef.current,
+          title: resolvedTitle,
+          content: html,
+          folder_id: resolvedFolderId ?? null,
+          updated_at: updatedNow,
+        },
+      });
+    } else {
+      broadcastSync("journal-upsert", {
+        journal: {
+          entry_date: id,
+          content: html,
+          updated_at: updatedNow,
+        },
+      });
+    }
 
     enqueueOfflineNoteChange({
       type: targetType,
@@ -1253,8 +1666,8 @@ export default function NotesPage() {
       updated_at: updatedNow,
       ...(targetType === "notes"
         ? {
-            title: queued?.title !== undefined ? queued.title : currNote?.title,
-            folder_id: queued?.folder_id !== undefined ? queued.folder_id : currNote?.folder_id,
+            title: resolvedTitle,
+            folder_id: resolvedFolderId,
           }
         : {}),
     });
@@ -1283,6 +1696,7 @@ export default function NotesPage() {
       removeFromOfflineQueue("journal", id);
       setJournals((prev) => prev.filter((j) => j.entry_date !== id));
       setTrash((prev) => [{ ...journal, deleted_at, isJournal: true }, ...prev]);
+      broadcastSync("item-trashed", { id, isJournal: true, deleted_at });
       setSelectedId(nextId);
       if (!nextId) setIsListVisible(true);
       if (navigator.onLine && uid) {
@@ -1290,10 +1704,15 @@ export default function NotesPage() {
       }
     } else {
       if (pendingTitleEditRef.current?.id === id) {
+        if (titleBroadcastTimerRef.current) {
+          clearTimeout(titleBroadcastTimerRef.current);
+          titleBroadcastTimerRef.current = null;
+        }
         if (titleSaveTimeoutRef.current) {
           clearTimeout(titleSaveTimeoutRef.current);
           titleSaveTimeoutRef.current = null;
         }
+        titleFirstDirtyAtRef.current = 0;
         pendingTitleEditRef.current = null;
       }
 
@@ -1301,6 +1720,7 @@ export default function NotesPage() {
       const hadPendingNew = readOfflineQueue().some((q) => q.type === "notes" && q.id === id && q.isNew);
       setNotes((prev) => prev.filter((n) => n.id !== id));
       setTrash((prev) => [{ ...note, deleted_at, isJournal: false }, ...prev]);
+      broadcastSync("item-trashed", { id, isJournal: false, deleted_at });
       setSelectedId(nextId);
       if (!nextId) setIsListVisible(true);
       if (navigator.onLine) {
@@ -1329,6 +1749,7 @@ export default function NotesPage() {
           (a, b) => new Date(b.entry_date).getTime() - new Date(a.entry_date).getTime()
         )
       );
+      broadcastSync("item-restored", { item: { ...item, deleted_at: null } });
       if (navigator.onLine && uid) {
         await supabase.from("journal_entries").update({ deleted_at: null }).eq("entry_date", id).eq("user_id", uid);
       }
@@ -1338,6 +1759,7 @@ export default function NotesPage() {
           (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
         )
       );
+      broadcastSync("item-restored", { item: { ...item, deleted_at: null } });
       if (navigator.onLine) {
         await supabase.from("notes").update({ deleted_at: null }).eq("id", id);
       }
@@ -1360,6 +1782,7 @@ export default function NotesPage() {
 
         removeFromOfflineQueue(item.isJournal ? "journal" : "notes", id);
         setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== id));
+        broadcastSync("item-deleted", { id, isJournal: Boolean(item.isJournal) });
 
         if (navigator.onLine) {
           if (item.isJournal && uid) {
@@ -1388,6 +1811,7 @@ export default function NotesPage() {
         if (notesTab === "journal") {
           trash.filter((t) => t.isJournal).forEach((t) => removeFromOfflineQueue("journal", t.entry_date));
           setTrash((prev) => prev.filter((t) => !t.isJournal));
+          broadcastSync("trash-emptied", { isJournal: true });
           if (navigator.onLine && uid) {
             await supabase.from("journal_entries").delete().eq("user_id", uid).not("deleted_at", "is", null);
           }
@@ -1395,6 +1819,7 @@ export default function NotesPage() {
           const trashNoteIds = trash.filter((t) => !t.isJournal).map((t) => t.id);
           removeNotesFromOfflineQueue(trashNoteIds);
           setTrash((prev) => prev.filter((t) => t.isJournal));
+          broadcastSync("trash-emptied", { isJournal: false });
           if (navigator.onLine && uid) {
             await supabase.from("notes").delete().eq("user_id", uid).not("deleted_at", "is", null);
           }
@@ -1646,12 +2071,58 @@ export default function NotesPage() {
                   if (targetId) {
                     pendingTitleEditRef.current = { id: targetId, title: nextTitle };
                   }
+
+                  const nowMs = Date.now();
+                  if (titleFirstDirtyAtRef.current === 0) {
+                    titleFirstDirtyAtRef.current = nowMs;
+                  }
+
+                  const emitTitleBroadcast = (tVal: string, tId: string | null) => {
+                    if (!tId) return;
+                    const curr = notesRef.current.find((n) => n.id === tId);
+                    broadcastSync("note-upsert", {
+                      note: {
+                        id: tId,
+                        user_id: curr?.user_id || userIdRef.current,
+                        title: tVal.trim() || "Untitled",
+                        folder_id: curr?.folder_id ?? null,
+                        updated_at: new Date().toISOString(),
+                      },
+                    });
+                  };
+
+                  const elapsedSinceBroadcast = nowMs - lastTitleBroadcastAtRef.current;
+                  if (elapsedSinceBroadcast >= 150) {
+                    if (titleBroadcastTimerRef.current) {
+                      clearTimeout(titleBroadcastTimerRef.current);
+                      titleBroadcastTimerRef.current = null;
+                    }
+                    lastTitleBroadcastAtRef.current = nowMs;
+                    emitTitleBroadcast(nextTitle, targetId);
+                  } else if (!titleBroadcastTimerRef.current) {
+                    titleBroadcastTimerRef.current = setTimeout(() => {
+                      titleBroadcastTimerRef.current = null;
+                      lastTitleBroadcastAtRef.current = Date.now();
+                      const latest = pendingTitleEditRef.current;
+                      if (latest) {
+                        emitTitleBroadcast(latest.title, latest.id);
+                      }
+                    }, 150 - elapsedSinceBroadcast);
+                  }
+
                   if (titleSaveTimeoutRef.current) clearTimeout(titleSaveTimeoutRef.current);
-                  titleSaveTimeoutRef.current = setTimeout(() => {
+                  const runTitleCommit = () => {
                     titleSaveTimeoutRef.current = null;
+                    titleFirstDirtyAtRef.current = 0;
                     pendingTitleEditRef.current = null;
                     commitNoteTitle(nextTitle, targetId);
-                  }, 500);
+                  };
+
+                  if (nowMs - titleFirstDirtyAtRef.current >= 900) {
+                    runTitleCommit();
+                  } else {
+                    titleSaveTimeoutRef.current = setTimeout(runTitleCommit, 350);
+                  }
                 }}
                 onBlur={updateNoteTitle}
                 onKeyDown={(e) => {
@@ -2244,6 +2715,9 @@ export default function NotesPage() {
                     editorStateKey={!isTrashOpen ? editorKey : undefined}
                     initialContent={selectedItem.content || "<p></p>"}
                     isEditable={!isTrashOpen}
+                    onLiveChange={(html, targetType) =>
+                      broadcastLiveContent(html, selectedItem.entry_date || selectedItem.id, targetType || activeItemType)
+                    }
                     onSave={(html, targetType) =>
                       saveContent(html, selectedItem.entry_date || selectedItem.id, targetType || activeItemType)
                     }
