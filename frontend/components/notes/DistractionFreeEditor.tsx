@@ -13,7 +13,11 @@ import { DOMParser as PMDOMParser, DOMSerializer as PMDOMSerializer, Fragment, S
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Extension } from "@tiptap/core";
-import { flushOfflineNotesKeepalive } from "@/lib/notesSync";
+import {
+  flushOfflineNotesKeepalive,
+  hasPendingOfflineNote,
+  subscribeOfflineQueueStatus,
+} from "@/lib/notesSync";
 import {
   Clock,
   Bold,
@@ -34,10 +38,11 @@ import {
 interface EditorProps {
   initialContent: string;
   isEditable?: boolean;
-  onSave: (content: string, noteType?: "notes" | "journal") => void;
+  onSave: (content: string, noteType?: "notes" | "journal") => void | Promise<boolean | void>;
   onLiveChange?: (content: string, noteType?: "notes" | "journal") => void;
   noteType?: "notes" | "journal";
   entryDate?: string;
+  syncItemId?: string;
   isSandbox?: boolean;
   shouldFocusOnMount?: boolean;
   editorStateKey?: string;
@@ -745,6 +750,7 @@ function DistractionFreeEditorInner({
   onLiveChange,
   noteType = "notes",
   entryDate,
+  syncItemId,
   isSandbox = false,
   shouldFocusOnMount = false,
   editorStateKey,
@@ -785,9 +791,11 @@ function DistractionFreeEditorInner({
   const onSaveRef = useRef(onSave);
   const onLiveChangeRef = useRef(onLiveChange);
   const noteTypeRef = useRef(noteType);
+  const syncItemIdRef = useRef(syncItemId);
   const editorStateKeyRef = useRef(editorStateKey);
   const isSandboxRef = useRef(isSandbox);
   const isEditableRef = useRef(isEditable);
+  const commitSaveRef = useRef<(ed: ReturnType<typeof useEditor>) => void>(() => {});
 
   useEffect(() => {
     setMounted(true);
@@ -811,6 +819,10 @@ function DistractionFreeEditorInner({
   }, [noteType]);
 
   useEffect(() => {
+    syncItemIdRef.current = syncItemId;
+  }, [syncItemId]);
+
+  useEffect(() => {
     editorStateKeyRef.current = editorStateKey;
   }, [editorStateKey]);
 
@@ -821,6 +833,73 @@ function DistractionFreeEditorInner({
   useEffect(() => {
     isEditableRef.current = isEditable;
   }, [isEditable]);
+
+  const updateSaveStatusFromQueue = useCallback((hadFailures: boolean) => {
+    if (isUnmountedRef.current || isSandboxRef.current) return;
+    if (isDirtyRef.current || saveTimeoutRef.current) return;
+
+    const id = syncItemIdRef.current;
+    if (!id || !hasPendingOfflineNote(noteTypeRef.current, id)) {
+      setSaveStatus("Saved");
+      return;
+    }
+
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setSaveStatus("Offline");
+      return;
+    }
+
+    setSaveStatus(hadFailures ? "Saved locally" : "Saving...");
+  }, []);
+
+  const commitEditorSave = useCallback(
+    (ed: ReturnType<typeof useEditor>) => {
+      if (!ed || ed.isDestroyed || !isEditableRef.current) return;
+      saveTimeoutRef.current = null;
+      firstDirtyAtRef.current = 0;
+
+      const html = ed.getHTML();
+      isDirtyRef.current = false;
+      lastAppliedPropContentRef.current = html;
+
+      const result = onSaveRef.current(html, noteTypeRef.current);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        (result as Promise<boolean | void>).then(
+          (synced) => {
+            if (isUnmountedRef.current || isDirtyRef.current || saveTimeoutRef.current) return;
+            if (synced === true) {
+              setSaveStatus("Saved");
+              return;
+            }
+            updateSaveStatusFromQueue(synced === false);
+          },
+          () => {
+            if (isUnmountedRef.current || isDirtyRef.current || saveTimeoutRef.current) return;
+            setSaveStatus(
+              typeof navigator !== "undefined" && !navigator.onLine
+                ? "Offline"
+                : "Saved locally"
+            );
+          }
+        );
+      } else if (!isUnmountedRef.current) {
+        setSaveStatus("Saved");
+      }
+    },
+    [updateSaveStatusFromQueue]
+  );
+
+  useEffect(() => {
+    commitSaveRef.current = commitEditorSave;
+  }, [commitEditorSave]);
+
+  useEffect(() => {
+    if (isSandbox || !isEditable || !syncItemId) return;
+    updateSaveStatusFromQueue(false);
+    return subscribeOfflineQueueStatus((status) => {
+      updateSaveStatusFromQueue(status.hadFailures);
+    });
+  }, [isSandbox, isEditable, syncItemId, updateSaveStatusFromQueue]);
 
   if (isClosingMobile && !prevClosingMobileRef.current) {
     wasKeyboardOpenOnCloseRef.current = isMobileKeyboardOpenRef.current;
@@ -1072,15 +1151,7 @@ function DistractionFreeEditorInner({
       // Flush pending debounced edits immediately when leaving the editor or switching windows
       if (saveTimeoutRef.current && isEditableRef.current && !ed.isDestroyed) {
         clearTimeout(saveTimeoutRef.current);
-        saveTimeoutRef.current = null;
-        firstDirtyAtRef.current = 0;
-        const html = ed.getHTML();
-        isDirtyRef.current = false;
-        lastAppliedPropContentRef.current = html;
-        onSaveRef.current(html, noteTypeRef.current);
-        if (!isUnmountedRef.current) {
-          setSaveStatus("Saved");
-        }
+        commitSaveRef.current(ed);
       }
 
       if (!isSandboxRef.current && editorStateKeyRef.current) {
@@ -1136,22 +1207,10 @@ function DistractionFreeEditorInner({
       setSaveStatus("Saving...");
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
 
-      const commitSave = () => {
-        saveTimeoutRef.current = null;
-        firstDirtyAtRef.current = 0;
-        const html = ed.getHTML();
-        isDirtyRef.current = false;
-        lastAppliedPropContentRef.current = html;
-        onSaveRef.current(html, noteTypeRef.current);
-        if (!isUnmountedRef.current) {
-          setSaveStatus("Saved");
-        }
-      };
-
       if (nowMs - firstDirtyAtRef.current >= 900) {
-        commitSave();
+        commitSaveRef.current(ed);
       } else {
-        saveTimeoutRef.current = setTimeout(commitSave, 350);
+        saveTimeoutRef.current = setTimeout(() => commitSaveRef.current(ed), 350);
       }
 
       ensureCursorVisibleRef.current(ed);
@@ -1166,15 +1225,7 @@ function DistractionFreeEditorInner({
     }
     if (saveTimeoutRef.current && editor && !editor.isDestroyed && isEditableRef.current) {
       clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = null;
-      firstDirtyAtRef.current = 0;
-      const html = editor.getHTML();
-      isDirtyRef.current = false;
-      lastAppliedPropContentRef.current = html;
-      onSaveRef.current(html, noteTypeRef.current);
-      if (!isUnmountedRef.current) {
-        setSaveStatus("Saved");
-      }
+      commitSaveRef.current(editor);
     }
   }, [editor]);
 
@@ -1752,7 +1803,7 @@ function DistractionFreeEditorInner({
         <div className="md:hidden flex w-full justify-between items-center gap-1.5 z-10 mt-2 mb-0">
           <span
             className={`text-[9px] font-bold uppercase tracking-widest whitespace-nowrap transition-colors pl-1 ${
-              saveStatus === "Saving..." ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#c4c0b8] dark:text-[#555]"
+              saveStatus !== "Saved" ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#c4c0b8] dark:text-[#555]"
             }`}
           >
             {saveStatus}
@@ -1920,7 +1971,7 @@ function DistractionFreeEditorInner({
           <div className="flex items-center gap-2 shrink-0">
             <span
               className={`text-[9px] font-bold uppercase tracking-widest whitespace-nowrap transition-colors ${
-                saveStatus === "Saving..." ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#c4c0b8] dark:text-[#555]"
+                saveStatus !== "Saved" ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#c4c0b8] dark:text-[#555]"
               }`}
             >
               {saveStatus}

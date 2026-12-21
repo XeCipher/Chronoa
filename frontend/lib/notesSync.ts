@@ -13,32 +13,71 @@ export interface OfflineQueueItem {
   mayHaveSentKeepalive?: boolean;
 }
 
-interface CachedAuth {
+export interface OfflineQueueStatus {
+  pendingCount: number;
+  online: boolean;
+  hadFailures: boolean;
+}
+
+interface AuthSessionLike {
+  user?: { id: string } | null;
+  access_token?: string | null;
+  expires_at?: number | null;
+}
+
+export interface CachedAuth {
   userId: string;
   accessToken: string;
   expiresAtMs: number;
 }
 
+interface SyncErrorInfo {
+  status?: number;
+  code?: string;
+  message: string;
+}
+
 const OFFLINE_QUEUE_KEY = "chronoa_offline_queue";
+const AUTH_TIMEOUT_MS = 8000;
+const REQUEST_TIMEOUT_MS = 10000;
+const TOKEN_REFRESH_BUFFER_MS = 60000;
+const MAX_RETRY_BACKOFF_MS = 15000;
 
 let offlineSyncPromise: Promise<{ syncedAny: boolean; hadFailures: boolean }> | null = null;
 let syncRequestedWhileRunning = false;
 let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let consecutiveFailures = 0;
 let authListenerInitialized = false;
+let authInitScheduled = false;
 let cachedAuth: CachedAuth | null = null;
 
 const recentlySyncedAt = new Map<string, number>();
 const keepaliveDispatchedNonces = new Set<string>();
+const statusListeners = new Set<(status: OfflineQueueStatus) => void>();
 
 export const createSyncNonce = () =>
   `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-const updateCachedAuth = (session: {
-  user?: { id: string } | null;
-  access_token?: string | null;
-  expires_at?: number | null;
-} | null) => {
-  if (!session?.user || !session.access_token) return;
+const getSupabaseRestConfig = (): { url: string; anonKey: string } | null => {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/+$/, "");
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) return null;
+  return { url, anonKey };
+};
+
+const deferredSetRealtimeAuth = (accessToken: string) => {
+  if (typeof window === "undefined" || !accessToken) return;
+  setTimeout(() => {
+    try {
+      supabase.realtime.setAuth(accessToken);
+    } catch {
+      // Ignore transient realtime client state errors
+    }
+  }, 0);
+};
+
+export const seedCachedAuth = (session: AuthSessionLike | null | undefined) => {
+  if (!session?.user?.id || !session.access_token) return;
   cachedAuth = {
     userId: session.user.id,
     accessToken: session.access_token,
@@ -48,22 +87,113 @@ const updateCachedAuth = (session: {
   };
 };
 
+export const clearCachedAuth = () => {
+  cachedAuth = null;
+};
+
+export const getCachedAuth = (): CachedAuth | null => cachedAuth;
+
 const ensureAuthCache = () => {
-  if (typeof window === "undefined" || authListenerInitialized) return;
-  authListenerInitialized = true;
+  if (typeof window === "undefined" || authListenerInitialized || authInitScheduled) return;
+  authInitScheduled = true;
 
-  supabase.auth.getSession().then(({ data: { session } }) => {
-    updateCachedAuth(session);
+  // Defer listener registration so boot-time calls don't race Supabase auth initialization
+  setTimeout(() => {
+    authInitScheduled = false;
+    if (authListenerInitialized) return;
+    authListenerInitialized = true;
+
+    supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || !session?.user?.id || !session.access_token) {
+        clearCachedAuth();
+        return;
+      }
+      seedCachedAuth(session);
+      deferredSetRealtimeAuth(session.access_token);
+    });
+  }, 0);
+};
+
+const withTimeout = <T,>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> => {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
   });
+};
 
-  supabase.auth.onAuthStateChange((event, session) => {
-    if (event === "SIGNED_OUT" || !session?.user || !session.access_token) {
-      cachedAuth = null;
-      return;
+const fetchWithTimeout = async (
+  url: string,
+  init: RequestInit,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<Response> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const buildRestHeaders = (
+  anonKey: string,
+  accessToken: string,
+  prefer?: string
+): Record<string, string> => ({
+  apikey: anonKey,
+  Authorization: `Bearer ${accessToken}`,
+  "Content-Type": "application/json",
+  ...(prefer ? { Prefer: prefer } : {}),
+});
+
+const parseRestError = async (res: Response): Promise<SyncErrorInfo> => {
+  let message = res.statusText || `HTTP ${res.status}`;
+  let code: string | undefined;
+
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        message =
+          parsed?.message ||
+          parsed?.error_description ||
+          parsed?.error ||
+          message;
+        code = parsed?.code;
+      } catch {
+        message = text;
+      }
     }
-    updateCachedAuth(session);
-    supabase.realtime.setAuth(session.access_token);
-  });
+  } catch {
+    // Keep HTTP status fallback
+  }
+
+  return { status: res.status, code, message };
+};
+
+const isAuthError = (err: SyncErrorInfo | any): boolean => {
+  if (!err) return false;
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    err.status === 401 ||
+    err.code === "PGRST301" ||
+    msg.includes("jwt") ||
+    msg.includes("expired") ||
+    msg.includes("unauthorized")
+  );
 };
 
 export const readOfflineQueue = (): OfflineQueueItem[] => {
@@ -87,8 +217,40 @@ const writeOfflineQueue = (queue: OfflineQueueItem[]) => {
   }
 };
 
+const emitQueueStatus = (hadFailures: boolean) => {
+  if (typeof window === "undefined") return;
+  const status: OfflineQueueStatus = {
+    pendingCount: readOfflineQueue().length,
+    online: navigator.onLine,
+    hadFailures,
+  };
+  statusListeners.forEach((listener) => {
+    try {
+      listener(status);
+    } catch {
+      // Keep other subscribers unaffected
+    }
+  });
+};
+
+export const subscribeOfflineQueueStatus = (
+  listener: (status: OfflineQueueStatus) => void
+): (() => void) => {
+  statusListeners.add(listener);
+  return () => {
+    statusListeners.delete(listener);
+  };
+};
+
 export const hasPendingOfflineNotes = (): boolean => {
   return readOfflineQueue().length > 0;
+};
+
+export const hasPendingOfflineNote = (
+  type: "notes" | "journal",
+  id: string
+): boolean => {
+  return readOfflineQueue().some((q) => q.type === type && q.id === id);
 };
 
 export const getRecentlySyncedAt = (type: "notes" | "journal", id: string): number => {
@@ -142,71 +304,115 @@ export const removeNotesFromOfflineQueue = (ids: string[]) => {
   }
 };
 
-const refreshAndSyncRealtimeAuth = async () => {
-  const { data, error } = await supabase.auth.refreshSession();
-  if (!error && data.session?.access_token) {
-    updateCachedAuth(data.session);
-    supabase.realtime.setAuth(data.session.access_token);
-    return data.session.user || null;
+const refreshAndSyncRealtimeAuth = async (): Promise<CachedAuth | null> => {
+  try {
+    const { data, error } = await withTimeout(
+      supabase.auth.refreshSession(),
+      AUTH_TIMEOUT_MS,
+      "refreshSession"
+    );
+    if (!error && data.session?.user?.id && data.session.access_token) {
+      seedCachedAuth(data.session);
+      deferredSetRealtimeAuth(data.session.access_token);
+      return cachedAuth;
+    }
+  } catch (err) {
+    console.warn("Notes auth refresh failed:", err);
   }
+
+  // Supabase auto-refresh may have updated cachedAuth while our call timed out
+  if (cachedAuth && Date.now() < cachedAuth.expiresAtMs - 5000) {
+    return cachedAuth;
+  }
+
   return null;
 };
 
-const resolveAuthenticatedUser = async () => {
+const resolveAuth = async (forceRefresh = false): Promise<CachedAuth | null> => {
   ensureAuthCache();
 
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-
-  if (session?.user && session.access_token) {
-    updateCachedAuth(session);
-    const expiresAtMs = session.expires_at ? session.expires_at * 1000 : cachedAuth?.expiresAtMs || 0;
-
-    // Proactively refresh before sending writes if the token is expired or close to expiry
-    if (expiresAtMs > 0 && Date.now() > expiresAtMs - 60000) {
-      const refreshedUser = await refreshAndSyncRealtimeAuth();
-      if (refreshedUser) return refreshedUser;
-    }
-
-    return session.user;
+  if (
+    !forceRefresh &&
+    cachedAuth &&
+    Date.now() < cachedAuth.expiresAtMs - TOKEN_REFRESH_BUFFER_MS
+  ) {
+    return cachedAuth;
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  return user || null;
-};
+  if (forceRefresh) {
+    return await refreshAndSyncRealtimeAuth();
+  }
 
-const isAuthError = (err: any): boolean => {
-  if (!err) return false;
-  const msg = String(err.message || "").toLowerCase();
-  return (
-    err.status === 401 ||
-    err.code === "PGRST301" ||
-    msg.includes("jwt") ||
-    msg.includes("expired") ||
-    msg.includes("unauthorized")
-  );
+  let sessionCheckFailed = false;
+  try {
+    const {
+      data: { session },
+    } = await withTimeout(supabase.auth.getSession(), AUTH_TIMEOUT_MS, "getSession");
+
+    if (session?.user?.id && session.access_token) {
+      seedCachedAuth(session);
+      if (cachedAuth && Date.now() < cachedAuth.expiresAtMs - TOKEN_REFRESH_BUFFER_MS) {
+        return cachedAuth;
+      }
+      return await refreshAndSyncRealtimeAuth();
+    }
+
+    // Explicitly signed out when getSession succeeds with no session
+    clearCachedAuth();
+    return null;
+  } catch (err) {
+    sessionCheckFailed = true;
+    console.warn("Notes session lookup stalled:", err);
+  }
+
+  if (sessionCheckFailed && cachedAuth && Date.now() < cachedAuth.expiresAtMs - 5000) {
+    return cachedAuth;
+  }
+
+  return await refreshAndSyncRealtimeAuth();
 };
 
 const syncSingleQueueItem = async (
   item: OfflineQueueItem,
-  userId: string
-): Promise<{ ok: boolean; error?: any }> => {
+  auth: CachedAuth
+): Promise<{ ok: boolean; error?: SyncErrorInfo | any }> => {
+  const rest = getSupabaseRestConfig();
+  if (!rest) {
+    return { ok: false, error: { message: "Missing Supabase configuration" } };
+  }
+
   // If a prior unload fired a keepalive request, avoid overwriting newer server edits
   if (item.mayHaveSentKeepalive) {
-    if (item.type === "notes") {
-      const { data: serverRow, error: checkErr } = await supabase
-        .from("notes")
-        .select("id, updated_at, title, content")
-        .eq("id", item.id)
-        .eq("user_id", userId)
-        .maybeSingle();
+    const checkUrl =
+      item.type === "notes"
+        ? `${rest.url}/rest/v1/notes?id=eq.${encodeURIComponent(
+            item.id
+          )}&user_id=eq.${encodeURIComponent(auth.userId)}&select=id,updated_at,title,content`
+        : `${rest.url}/rest/v1/journal_entries?entry_date=eq.${encodeURIComponent(
+            item.id
+          )}&user_id=eq.${encodeURIComponent(
+            auth.userId
+          )}&select=entry_date,updated_at,content,deleted_at`;
 
-      if (!checkErr && serverRow) {
+    const checkRes = await fetchWithTimeout(checkUrl, {
+      method: "GET",
+      headers: buildRestHeaders(rest.anonKey, auth.accessToken),
+    });
+
+    if (checkRes.status === 401) {
+      return { ok: false, error: await parseRestError(checkRes) };
+    }
+
+    if (checkRes.ok) {
+      const rows = await checkRes.json();
+      const serverRow = Array.isArray(rows) ? rows[0] : null;
+
+      if (serverRow && (item.type === "notes" || !serverRow.deleted_at)) {
         const sameContent = (serverRow.content ?? "") === (item.content ?? "");
-        const sameTitle = item.title === undefined || serverRow.title === item.title;
+        const sameTitle =
+          item.type !== "notes" ||
+          item.title === undefined ||
+          serverRow.title === item.title;
         const serverUpdatedMs = serverRow.updated_at
           ? new Date(serverRow.updated_at).getTime()
           : 0;
@@ -216,42 +422,32 @@ const syncSingleQueueItem = async (
           return { ok: true };
         }
       }
-    } else {
-      const { data: serverRow, error: checkErr } = await supabase
-        .from("journal_entries")
-        .select("entry_date, updated_at, content, deleted_at")
-        .eq("entry_date", item.id)
-        .eq("user_id", userId)
-        .maybeSingle();
-
-      if (!checkErr && serverRow && !serverRow.deleted_at) {
-        const sameContent = (serverRow.content ?? "") === (item.content ?? "");
-        const serverUpdatedMs = serverRow.updated_at
-          ? new Date(serverRow.updated_at).getTime()
-          : 0;
-        const itemUpdatedMs = new Date(item.updated_at).getTime();
-
-        if (sameContent || serverUpdatedMs > itemUpdatedMs) {
-          return { ok: true };
-        }
-      }
     }
   }
 
   if (item.type === "notes") {
-    if (item.isNew) {
-      const { error } = await supabase.from("notes").upsert(
-        {
+    const upsertNote = async () => {
+      const res = await fetchWithTimeout(`${rest.url}/rest/v1/notes?on_conflict=id`, {
+        method: "POST",
+        headers: buildRestHeaders(
+          rest.anonKey,
+          auth.accessToken,
+          "resolution=merge-duplicates,return=minimal"
+        ),
+        body: JSON.stringify({
           id: item.id,
-          user_id: userId,
+          user_id: auth.userId,
           title: item.title ?? "New Note",
           content: item.content ?? "<p></p>",
           folder_id: item.folder_id ?? null,
           updated_at: item.updated_at,
-        },
-        { onConflict: "id" }
-      );
-      return error ? { ok: false, error } : { ok: true };
+        }),
+      });
+      return res.ok ? { ok: true } : { ok: false, error: await parseRestError(res) };
+    };
+
+    if (item.isNew) {
+      return await upsertNote();
     }
 
     const payload: Record<string, any> = {
@@ -261,61 +457,56 @@ const syncSingleQueueItem = async (
     if (item.title !== undefined) payload.title = item.title;
     if (item.folder_id !== undefined) payload.folder_id = item.folder_id;
 
-    const { data, error } = await supabase
-      .from("notes")
-      .update(payload)
-      .eq("id", item.id)
-      .eq("user_id", userId)
-      .select("id");
+    const patchRes = await fetchWithTimeout(
+      `${rest.url}/rest/v1/notes?id=eq.${encodeURIComponent(
+        item.id
+      )}&user_id=eq.${encodeURIComponent(auth.userId)}&select=id`,
+      {
+        method: "PATCH",
+        headers: buildRestHeaders(
+          rest.anonKey,
+          auth.accessToken,
+          "return=representation"
+        ),
+        body: JSON.stringify(payload),
+      }
+    );
 
-    if (error) {
-      return { ok: false, error };
+    if (!patchRes.ok) {
+      return { ok: false, error: await parseRestError(patchRes) };
     }
 
-    if (data && data.length === 0) {
-      const { error: upsertErr } = await supabase.from("notes").upsert(
-        {
-          id: item.id,
-          user_id: userId,
-          title: item.title ?? "New Note",
-          content: item.content ?? "<p></p>",
-          folder_id: item.folder_id ?? null,
-          updated_at: item.updated_at,
-        },
-        { onConflict: "id" }
-      );
-      return upsertErr ? { ok: false, error: upsertErr } : { ok: true };
+    const rows = await patchRes.json();
+    if (Array.isArray(rows) && rows.length === 0) {
+      return await upsertNote();
     }
 
     return { ok: true };
   }
 
-  const { data, error } = await supabase
-    .from("journal_entries")
-    .update({
-      content: item.content,
-      updated_at: item.updated_at,
-      deleted_at: null,
-    })
-    .eq("entry_date", item.id)
-    .eq("user_id", userId)
-    .select("entry_date");
+  // Atomic upsert avoids duplicate-key races when creating/updating a daily journal entry
+  const journalRes = await fetchWithTimeout(
+    `${rest.url}/rest/v1/journal_entries?on_conflict=user_id,entry_date`,
+    {
+      method: "POST",
+      headers: buildRestHeaders(
+        rest.anonKey,
+        auth.accessToken,
+        "resolution=merge-duplicates,return=minimal"
+      ),
+      body: JSON.stringify({
+        user_id: auth.userId,
+        entry_date: item.id,
+        content: item.content,
+        updated_at: item.updated_at,
+        deleted_at: null,
+      }),
+    }
+  );
 
-  if (error) {
-    return { ok: false, error };
-  }
-
-  if (data && data.length === 0) {
-    const { error: insertError } = await supabase.from("journal_entries").insert({
-      user_id: userId,
-      entry_date: item.id,
-      content: item.content,
-      updated_at: item.updated_at,
-    });
-    return insertError ? { ok: false, error: insertError } : { ok: true };
-  }
-
-  return { ok: true };
+  return journalRes.ok
+    ? { ok: true }
+    : { ok: false, error: await parseRestError(journalRes) };
 };
 
 export const syncOfflineNotesQueue = async (): Promise<{
@@ -329,6 +520,7 @@ export const syncOfflineNotesQueue = async (): Promise<{
   ensureAuthCache();
 
   if (!navigator.onLine) {
+    emitQueueStatus(false);
     return { syncedAny: false, hadFailures: false };
   }
 
@@ -351,11 +543,12 @@ export const syncOfflineNotesQueue = async (): Promise<{
     try {
       const queue = readOfflineQueue();
       if (queue.length === 0) {
+        consecutiveFailures = 0;
         return { syncedAny: false, hadFailures: false };
       }
 
-      const user = await resolveAuthenticatedUser();
-      if (!user) {
+      let activeAuth = await resolveAuth(false);
+      if (!activeAuth) {
         hadFailures = true;
         shouldRetryBackoff = true;
         return { syncedAny: false, hadFailures: true };
@@ -368,12 +561,15 @@ export const syncOfflineNotesQueue = async (): Promise<{
         const itemToken = item.syncNonce || item.updated_at;
 
         try {
-          let result = await syncSingleQueueItem(item, user.id);
+          let result = await syncSingleQueueItem(item, activeAuth);
 
           if (!result.ok && isAuthError(result.error) && !triedTokenRefresh) {
             triedTokenRefresh = true;
-            await refreshAndSyncRealtimeAuth();
-            result = await syncSingleQueueItem(item, user.id);
+            const refreshed = await resolveAuth(true);
+            if (refreshed) {
+              activeAuth = refreshed;
+              result = await syncSingleQueueItem(item, activeAuth);
+            }
           }
 
           if (result.ok) {
@@ -382,9 +578,14 @@ export const syncOfflineNotesQueue = async (): Promise<{
             syncedAny = true;
           } else {
             hadFailures = true;
+            console.warn(
+              `Failed to sync ${item.type} (${item.id}):`,
+              result.error?.message || result.error
+            );
           }
-        } catch {
+        } catch (err) {
           hadFailures = true;
+          console.warn(`Error syncing ${item.type} (${item.id}):`, err);
         }
       }
 
@@ -408,6 +609,9 @@ export const syncOfflineNotesQueue = async (): Promise<{
         }
       }
 
+      consecutiveFailures = hadFailures ? consecutiveFailures + 1 : 0;
+      emitQueueStatus(hadFailures);
+
       return { syncedAny, hadFailures };
     } finally {
       offlineSyncPromise = null;
@@ -418,10 +622,14 @@ export const syncOfflineNotesQueue = async (): Promise<{
           syncOfflineNotesQueue();
         }, 150);
       } else if (shouldRetryBackoff && navigator.onLine) {
+        const delay = Math.min(
+          MAX_RETRY_BACKOFF_MS,
+          2500 * Math.pow(1.5, Math.max(0, consecutiveFailures - 1))
+        );
         retryTimeoutId = setTimeout(() => {
           retryTimeoutId = null;
           syncOfflineNotesQueue();
-        }, 2500);
+        }, delay);
       }
     }
   })();
@@ -439,9 +647,8 @@ export const flushOfflineNotesKeepalive = () => {
   const queue = readOfflineQueue();
   if (queue.length === 0) return;
 
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!supabaseUrl || !supabaseAnonKey || !cachedAuth) return;
+  const rest = getSupabaseRestConfig();
+  if (!rest || !cachedAuth) return;
   if (Date.now() > cachedAuth.expiresAtMs - 5000) return;
 
   const auth = cachedAuth;
@@ -456,18 +663,13 @@ export const flushOfflineNotesKeepalive = () => {
     let url = "";
     let method: "POST" | "PATCH" = "PATCH";
     let bodyObj: Record<string, any>;
-    const headers: Record<string, string> = {
-      apikey: supabaseAnonKey,
-      Authorization: `Bearer ${auth.accessToken}`,
-      "Content-Type": "application/json",
-      Prefer: "return=minimal",
-    };
+    let prefer = "return=minimal";
 
     if (item.type === "notes") {
       if (item.isNew) {
-        url = `${supabaseUrl}/rest/v1/notes?on_conflict=id`;
+        url = `${rest.url}/rest/v1/notes?on_conflict=id`;
         method = "POST";
-        headers.Prefer = "resolution=merge-duplicates,return=minimal";
+        prefer = "resolution=merge-duplicates,return=minimal";
         bodyObj = {
           id: item.id,
           user_id: auth.userId,
@@ -477,7 +679,7 @@ export const flushOfflineNotesKeepalive = () => {
           updated_at: item.updated_at,
         };
       } else {
-        url = `${supabaseUrl}/rest/v1/notes?id=eq.${encodeURIComponent(
+        url = `${rest.url}/rest/v1/notes?id=eq.${encodeURIComponent(
           item.id
         )}&user_id=eq.${encodeURIComponent(auth.userId)}`;
         method = "PATCH";
@@ -489,9 +691,9 @@ export const flushOfflineNotesKeepalive = () => {
         if (item.folder_id !== undefined) bodyObj.folder_id = item.folder_id;
       }
     } else {
-      url = `${supabaseUrl}/rest/v1/journal_entries?on_conflict=user_id,entry_date`;
+      url = `${rest.url}/rest/v1/journal_entries?on_conflict=user_id,entry_date`;
       method = "POST";
-      headers.Prefer = "resolution=merge-duplicates,return=minimal";
+      prefer = "resolution=merge-duplicates,return=minimal";
       bodyObj = {
         user_id: auth.userId,
         entry_date: item.id,
@@ -502,8 +704,10 @@ export const flushOfflineNotesKeepalive = () => {
     }
 
     const body = JSON.stringify(bodyObj);
-    // Browser fetch keepalive enforces a 64KB total payload limit across pending requests
-    if (body.length > 48000) {
+    // Browser fetch keepalive enforces a 64KB UTF-8 byte limit across pending requests
+    const byteSize =
+      typeof Blob !== "undefined" ? new Blob([body]).size : body.length;
+    if (byteSize > 48000) {
       return item;
     }
 
@@ -512,7 +716,7 @@ export const flushOfflineNotesKeepalive = () => {
 
     fetch(url, {
       method,
-      headers,
+      headers: buildRestHeaders(rest.anonKey, auth.accessToken, prefer),
       body,
       keepalive: true,
     })
@@ -530,6 +734,7 @@ export const flushOfflineNotesKeepalive = () => {
           );
           if (cleaned.length !== latest.length) {
             writeOfflineQueue(cleaned);
+            emitQueueStatus(false);
           }
         }
       })

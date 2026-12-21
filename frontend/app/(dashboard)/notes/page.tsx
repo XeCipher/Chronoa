@@ -6,6 +6,11 @@ import React from "react";
 import { supabase } from "@/lib/supabase";
 import {
   createSyncNonce,
+  seedCachedAuth,
+  clearCachedAuth,
+  getCachedAuth,
+  hasPendingOfflineNotes,
+  hasPendingOfflineNote,
   enqueueOfflineNoteChange,
   removeFromOfflineQueue,
   removeNotesFromOfflineQueue,
@@ -55,6 +60,21 @@ const getLocalYYYYMMDD = (date: Date) => {
   const d = String(date.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 };
+
+const withSessionTimeout = <T,>(promise: PromiseLike<T>, ms = 5000): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Session lookup timed out")), ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 
 const Snippet = React.memo(({ plain, query }: { plain: string; query: string }) => {
   if (!plain) return <span className="text-[#b0ad9a] dark:text-[#555] opacity-50 italic">No content.</span>;
@@ -232,7 +252,10 @@ export default function NotesPage() {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user?.id) userIdRef.current = session.user.id;
+      if (session?.user?.id) {
+        userIdRef.current = session.user.id;
+        seedCachedAuth(session);
+      }
     });
   }, []);
 
@@ -254,6 +277,8 @@ export default function NotesPage() {
   const broadcastSync = useCallback((event: string, payload: Record<string, any>) => {
     const ch = realtimeChannelRef.current;
     if (!ch || !realtimeSubscribedRef.current) return;
+    const chState = (ch as { state?: string }).state;
+    if (chState && chState !== "joined") return;
     ch.send({
       type: "broadcast",
       event,
@@ -630,20 +655,38 @@ export default function NotesPage() {
 
   const resolveUserId = useCallback(async (): Promise<string | null> => {
     if (userIdRef.current) return userIdRef.current;
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.user?.id) {
-      userIdRef.current = session.user.id;
-      return session.user.id;
+
+    const cached = getCachedAuth();
+    if (cached?.userId) {
+      userIdRef.current = cached.userId;
+      return cached.userId;
     }
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (user?.id) {
-      userIdRef.current = user.id;
-      return user.id;
+
+    try {
+      const {
+        data: { session },
+      } = await withSessionTimeout(supabase.auth.getSession());
+      if (session?.user?.id) {
+        userIdRef.current = session.user.id;
+        seedCachedAuth(session);
+        return session.user.id;
+      }
+    } catch {
+      // Fall through to getUser
     }
+
+    try {
+      const {
+        data: { user },
+      } = await withSessionTimeout(supabase.auth.getUser());
+      if (user?.id) {
+        userIdRef.current = user.id;
+        return user.id;
+      }
+    } catch {
+      // Unresolved right now
+    }
+
     return null;
   }, []);
 
@@ -872,7 +915,18 @@ export default function NotesPage() {
     let isMounted = true;
     let hasSubscribedOnce = false;
     let reconnectTimer: NodeJS.Timeout | null = null;
+    let realtimeFetchTimer: NodeJS.Timeout | null = null;
+    let authEventTimer: NodeJS.Timeout | null = null;
     let setupInFlight = false;
+    let pendingForceRecreate = false;
+
+    const scheduleRealtimeFetch = () => {
+      if (realtimeFetchTimer) clearTimeout(realtimeFetchTimer);
+      realtimeFetchTimer = setTimeout(() => {
+        realtimeFetchTimer = null;
+        if (isMounted) fetchDataRef.current(true);
+      }, 150);
+    };
 
     const handleRemoteNoteUpsert = (payload: any) => {
       if (!payload || payload.senderId === clientTabIdRef.current || !payload.note?.id) return;
@@ -1033,41 +1087,95 @@ export default function NotesPage() {
       setTrash((prev) => prev.filter((t) => t.isJournal !== Boolean(payload.isJournal)));
     };
 
-    const ensureRealtimeChannel = async (forceRecreate = false) => {
-      if (!isMounted || setupInFlight) return;
+    const ensureRealtimeChannel = async (
+      forceRecreate = false,
+      overrideUserId?: string,
+      overrideAccessToken?: string
+    ) => {
+      if (!isMounted) return;
+      if (setupInFlight) {
+        if (forceRecreate) pendingForceRecreate = true;
+        return;
+      }
       setupInFlight = true;
 
       try {
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
-        const uid = session?.user?.id || (await resolveUserId());
+        let uid = overrideUserId || null;
+        let accessToken = overrideAccessToken || null;
+
+        if (!uid || !accessToken) {
+          const cached = getCachedAuth();
+          if (cached?.userId && cached.accessToken && Date.now() < cached.expiresAtMs - 30000) {
+            uid = uid || cached.userId;
+            accessToken = accessToken || cached.accessToken;
+          } else {
+            try {
+              const {
+                data: { session },
+              } = await withSessionTimeout(supabase.auth.getSession());
+              if (session?.user?.id) {
+                seedCachedAuth(session);
+                uid = uid || session.user.id;
+                accessToken = accessToken || session.access_token || null;
+              }
+            } catch {
+              // Fall back to cached userId below if available
+            }
+          }
+        }
+
+        if (!uid) uid = await resolveUserId();
         if (!isMounted || !uid) return;
 
-        if (session?.access_token) {
-          supabase.realtime.setAuth(session.access_token);
+        userIdRef.current = uid;
+
+        if (accessToken) {
+          try {
+            supabase.realtime.setAuth(accessToken);
+          } catch {
+            // Ignore transient realtime auth update issues
+          }
         }
+
+        const existingChannel = realtimeChannelRef.current;
+        const existingState = (existingChannel as { state?: string } | null)?.state;
+        const socketConnected =
+          typeof supabase.realtime.isConnected === "function"
+            ? supabase.realtime.isConnected()
+            : true;
 
         if (
           !forceRecreate &&
-          realtimeChannelRef.current &&
+          existingChannel &&
           realtimeUidRef.current === uid &&
-          realtimeSubscribedRef.current
+          realtimeSubscribedRef.current &&
+          (!existingState || existingState === "joined") &&
+          socketConnected
         ) {
           return;
         }
 
-        if (realtimeChannelRef.current) {
-          supabase.removeChannel(realtimeChannelRef.current);
+        // Detach the old ref before awaiting removeChannel so its CLOSED event can't clobber the new channel
+        if (existingChannel) {
           realtimeChannelRef.current = null;
           realtimeSubscribedRef.current = false;
+          await Promise.race([
+            supabase.removeChannel(existingChannel).catch(() => {}),
+            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+          ]);
         }
 
+        if (!isMounted) return;
+
+        const channel = supabase.channel(`notes_sync_${uid}`, {
+          config: { broadcast: { self: false } },
+        });
+
+        realtimeChannelRef.current = channel;
         realtimeUidRef.current = uid;
-        const channel = supabase
-          .channel(`notes_sync_${uid}`, {
-            config: { broadcast: { self: false } },
-          })
+        realtimeSubscribedRef.current = false;
+
+        channel
           .on("broadcast", { event: "note-upsert" }, ({ payload }) => handleRemoteNoteUpsert(payload))
           .on("broadcast", { event: "journal-upsert" }, ({ payload }) => handleRemoteJournalUpsert(payload))
           .on("broadcast", { event: "item-trashed" }, ({ payload }) => handleRemoteItemTrashed(payload))
@@ -1078,16 +1186,16 @@ export default function NotesPage() {
             if (payload?.senderId !== clientTabIdRef.current) fetchDataRef.current(true);
           })
           .on("postgres_changes", { event: "*", schema: "public", table: "notes" }, () => {
-            fetchDataRef.current(true);
+            scheduleRealtimeFetch();
           })
           .on("postgres_changes", { event: "*", schema: "public", table: "journal_entries" }, () => {
-            fetchDataRef.current(true);
+            scheduleRealtimeFetch();
           })
           .on("postgres_changes", { event: "*", schema: "public", table: "note_folders" }, () => {
-            fetchDataRef.current(true);
+            scheduleRealtimeFetch();
           })
           .subscribe((status) => {
-            if (!isMounted) return;
+            if (!isMounted || realtimeChannelRef.current !== channel) return;
             if (status === "SUBSCRIBED") {
               realtimeSubscribedRef.current = true;
               if (hasSubscribedOnce) {
@@ -1098,6 +1206,7 @@ export default function NotesPage() {
               realtimeSubscribedRef.current = false;
               if (reconnectTimer) clearTimeout(reconnectTimer);
               reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
                 if (isMounted && navigator.onLine) {
                   ensureRealtimeChannel(true);
                   fetchDataRef.current(true);
@@ -1105,10 +1214,12 @@ export default function NotesPage() {
               }, 1500);
             }
           });
-
-        realtimeChannelRef.current = channel;
       } finally {
         setupInFlight = false;
+        if (pendingForceRecreate && isMounted) {
+          pendingForceRecreate = false;
+          ensureRealtimeChannel(true);
+        }
       }
     };
 
@@ -1126,6 +1237,9 @@ export default function NotesPage() {
         flushPendingTitleSave();
         syncOfflineNotesQueue();
       } else if (document.visibilityState === "visible") {
+        if (hasPendingOfflineNotes()) {
+          syncOfflineNotesQueue();
+        }
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1135,6 +1249,9 @@ export default function NotesPage() {
 
     const handleFocus = () => {
       if (document.visibilityState === "visible") {
+        if (hasPendingOfflineNotes()) {
+          syncOfflineNotesQueue();
+        }
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1144,6 +1261,9 @@ export default function NotesPage() {
 
     const handlePageShow = () => {
       if (document.visibilityState === "visible") {
+        if (hasPendingOfflineNotes()) {
+          syncOfflineNotesQueue();
+        }
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1166,6 +1286,9 @@ export default function NotesPage() {
     // Gentle visible-tab sync fallback in case a mobile WebSocket silently disconnects
     const interval = setInterval(() => {
       if (document.visibilityState === "visible" && navigator.onLine) {
+        if (hasPendingOfflineNotes()) {
+          syncOfflineNotesQueue();
+        }
         ensureRealtimeChannel(false);
         fetchDataRef.current(false);
       }
@@ -1174,12 +1297,38 @@ export default function NotesPage() {
     const {
       data: { subscription: authSub },
     } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "TOKEN_REFRESHED" || event === "SIGNED_IN") {
-        if (session?.access_token) {
-          supabase.realtime.setAuth(session.access_token);
-        }
-        ensureRealtimeChannel(!realtimeSubscribedRef.current);
-        fetchDataRef.current(true);
+      if (event === "SIGNED_OUT") {
+        clearCachedAuth();
+        return;
+      }
+
+      if (session?.user?.id && session.access_token) {
+        seedCachedAuth(session);
+        userIdRef.current = session.user.id;
+      }
+
+      if (event === "TOKEN_REFRESHED" || event === "SIGNED_IN" || event === "INITIAL_SESSION") {
+        // Defer auth/realtime/db calls out of the callback to prevent supabase-js lock deadlocks
+        const accessToken = session?.access_token;
+        const userId = session?.user?.id;
+        if (authEventTimer) clearTimeout(authEventTimer);
+        authEventTimer = setTimeout(() => {
+          authEventTimer = null;
+          if (!isMounted) return;
+          if (accessToken) {
+            try {
+              supabase.realtime.setAuth(accessToken);
+            } catch {
+              // Ignore transient realtime auth update issues
+            }
+          }
+          if (event === "INITIAL_SESSION") {
+            ensureRealtimeChannel(false, userId, accessToken);
+            return;
+          }
+          ensureRealtimeChannel(!realtimeSubscribedRef.current, userId, accessToken);
+          fetchDataRef.current(true);
+        }, 0);
       }
     });
 
@@ -1194,11 +1343,14 @@ export default function NotesPage() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(interval);
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (realtimeChannelRef.current) {
-        supabase.removeChannel(realtimeChannelRef.current);
-        realtimeChannelRef.current = null;
-      }
+      if (realtimeFetchTimer) clearTimeout(realtimeFetchTimer);
+      if (authEventTimer) clearTimeout(authEventTimer);
+      const channelToRemove = realtimeChannelRef.current;
+      realtimeChannelRef.current = null;
       realtimeSubscribedRef.current = false;
+      if (channelToRemove) {
+        supabase.removeChannel(channelToRemove).catch(() => {});
+      }
       authSub.unsubscribe();
     };
   }, [flushPendingTitleSave, resolveUserId]);
@@ -1525,20 +1677,12 @@ export default function NotesPage() {
     if (navigator.onLine) {
       const uid = await resolveUserId();
       if (!uid) return;
-      const { data, error } = await supabase
+      await supabase
         .from("journal_entries")
-        .update({ content: "<p></p>" })
-        .eq("entry_date", dateStr)
-        .eq("user_id", uid)
-        .select();
-
-      if (!error && data && data.length === 0) {
-        await supabase.from("journal_entries").insert({
-          user_id: uid,
-          entry_date: dateStr,
-          content: "<p></p>",
-        });
-      }
+        .upsert(
+          { user_id: uid, entry_date: dateStr, content: "<p></p>" },
+          { onConflict: "user_id,entry_date", ignoreDuplicates: true }
+        );
     }
   };
 
@@ -1614,8 +1758,12 @@ export default function NotesPage() {
     [isTrashOpen, notesTab, broadcastSync]
   );
 
-  const saveContent = async (html: string, id: string, explicitType?: "notes" | "journal") => {
-    if (!id || isTrashOpen) return;
+  const saveContent = async (
+    html: string,
+    id: string,
+    explicitType?: "notes" | "journal"
+  ): Promise<boolean> => {
+    if (!id || isTrashOpen) return true;
     const targetType: "notes" | "journal" = explicitType || (notesTab === "journal" ? "journal" : "notes");
     const updatedNow = new Date().toISOString();
 
@@ -1671,7 +1819,9 @@ export default function NotesPage() {
           }
         : {}),
     });
-    syncOfflineNotesQueue();
+
+    const { hadFailures } = await syncOfflineNotesQueue();
+    return !hadFailures && !hasPendingOfflineNote(targetType, id);
   };
 
   const getNextId = (idToDelete: string) => {
@@ -2713,6 +2863,7 @@ export default function NotesPage() {
                   <DistractionFreeEditor
                     key={editorKey}
                     editorStateKey={!isTrashOpen ? editorKey : undefined}
+                    syncItemId={selectedItem.entry_date || selectedItem.id}
                     initialContent={selectedItem.content || "<p></p>"}
                     isEditable={!isTrashOpen}
                     onLiveChange={(html, targetType) =>

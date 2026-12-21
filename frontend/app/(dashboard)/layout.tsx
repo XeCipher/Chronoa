@@ -9,6 +9,8 @@ import { useUiStore } from "@/store/uiStore";
 import { useTimerStore } from "@/store/timerStore";
 import { isValidHomeClockStyle } from "@/lib/clockStyles";
 import {
+  seedCachedAuth,
+  clearCachedAuth,
   hasPendingOfflineNotes,
   syncOfflineNotesQueue,
   flushOfflineNotesKeepalive,
@@ -143,12 +145,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === "SIGNED_OUT") {
+        clearCachedAuth();
         clearUserCaches();
         if (window.location.pathname !== "/") {
           window.location.href = "/";
         }
+        return;
+      }
+      if (session?.user && session.access_token) {
+        seedCachedAuth(session);
       }
     });
     return () => subscription.unsubscribe();
@@ -298,6 +305,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       if (!isMounted) return;
 
       if (session?.user) {
+        seedCachedAuth(session);
         const currentUserId = session.user.id;
         cacheUserMetadata(session.user);
         setUserId(currentUserId);
@@ -335,6 +343,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             }
           }
           if (!user || error) {
+            clearCachedAuth();
             clearUserCaches();
             await supabase.auth.signOut();
             if (window.location.pathname !== "/") {
