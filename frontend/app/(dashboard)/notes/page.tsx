@@ -497,18 +497,21 @@ export default function NotesPage() {
             await pendingLifecycle;
           }
 
-          while (st.pending && !st.deleted) {
-            const payload = st.pending;
-            st.pending = null;
-            const waitersForBatch = st.waiters;
-            st.waiters = [];
+          while (true) {
+            const current = getNoteWriteState(id);
+            if (!current.pending || current.deleted) break;
+
+            const payload = current.pending;
+            current.pending = null;
+            const waitersForBatch = current.waiters;
+            current.waiters = [];
 
             const uid = await resolveUserId();
             let ok = false;
 
             if (uid) {
               lastLocalWriteAtRef.current.set(`notes:${id}`, Date.now());
-              if (st.needsInsert) {
+              if (current.needsInsert) {
                 const { error } = await supabase.from("notes").upsert(
                   {
                     id,
@@ -523,7 +526,7 @@ export default function NotesPage() {
                 );
                 ok = !error;
                 if (ok) {
-                  st.needsInsert = false;
+                  getNoteWriteState(id).needsInsert = false;
                 } else {
                   console.error("Error saving new note:", error);
                 }
@@ -547,33 +550,36 @@ export default function NotesPage() {
               }
             }
 
+            // Re-read state after await so edits queued mid-request aren't missed
+            const latest = getNoteWriteState(id);
             if (ok) {
               lastLocalWriteAtRef.current.set(`notes:${id}`, Date.now());
-              st.failed = false;
-              st.failedPayload = null;
-            } else if (!st.deleted) {
-              st.failed = true;
-              if (st.pending) {
-                st.pending = {
+              latest.failed = false;
+              latest.failedPayload = null;
+            } else if (!latest.deleted) {
+              latest.failed = true;
+              if (latest.pending) {
+                latest.pending = {
                   ...payload,
-                  ...st.pending,
+                  ...latest.pending,
                 };
               } else {
-                st.failedPayload = payload;
+                latest.failedPayload = payload;
               }
             }
 
             waitersForBatch.forEach((resolve) => resolve(ok));
           }
         } finally {
-          st.inFlight = false;
-          st.currentPromise = null;
-          if (st.pending && !st.deleted) {
+          const latest = getNoteWriteState(id);
+          latest.inFlight = false;
+          latest.currentPromise = null;
+          if (latest.pending && !latest.deleted) {
             drainNoteQueue(id);
-          } else if (st.waiters.length > 0) {
-            const remaining = st.waiters;
-            st.waiters = [];
-            remaining.forEach((resolve) => resolve(!st.deleted && !st.failed));
+          } else if (latest.waiters.length > 0) {
+            const remaining = latest.waiters;
+            latest.waiters = [];
+            remaining.forEach((resolve) => resolve(!latest.deleted && !latest.failed));
           }
         }
       };
@@ -622,11 +628,14 @@ export default function NotesPage() {
             await pendingLifecycle;
           }
 
-          while (st.pending && !st.deleted) {
-            const payload = st.pending;
-            st.pending = null;
-            const waitersForBatch = st.waiters;
-            st.waiters = [];
+          while (true) {
+            const current = getJournalWriteState(entryDate);
+            if (!current.pending || current.deleted) break;
+
+            const payload = current.pending;
+            current.pending = null;
+            const waitersForBatch = current.waiters;
+            current.waiters = [];
 
             const uid = await resolveUserId();
             let ok = false;
@@ -649,33 +658,36 @@ export default function NotesPage() {
               }
             }
 
+            // Re-read state after await so edits queued mid-request aren't missed
+            const latest = getJournalWriteState(entryDate);
             if (ok) {
               lastLocalWriteAtRef.current.set(`journal:${entryDate}`, Date.now());
-              st.failed = false;
-              st.failedPayload = null;
-            } else if (!st.deleted) {
-              st.failed = true;
-              if (st.pending) {
-                st.pending = {
+              latest.failed = false;
+              latest.failedPayload = null;
+            } else if (!latest.deleted) {
+              latest.failed = true;
+              if (latest.pending) {
+                latest.pending = {
                   ...payload,
-                  ...st.pending,
+                  ...latest.pending,
                 };
               } else {
-                st.failedPayload = payload;
+                latest.failedPayload = payload;
               }
             }
 
             waitersForBatch.forEach((resolve) => resolve(ok));
           }
         } finally {
-          st.inFlight = false;
-          st.currentPromise = null;
-          if (st.pending && !st.deleted) {
+          const latest = getJournalWriteState(entryDate);
+          latest.inFlight = false;
+          latest.currentPromise = null;
+          if (latest.pending && !latest.deleted) {
             drainJournalQueue(entryDate);
-          } else if (st.waiters.length > 0) {
-            const remaining = st.waiters;
-            st.waiters = [];
-            remaining.forEach((resolve) => resolve(!st.deleted && !st.failed));
+          } else if (latest.waiters.length > 0) {
+            const remaining = latest.waiters;
+            latest.waiters = [];
+            remaining.forEach((resolve) => resolve(!latest.deleted && !latest.failed));
           }
         }
       };
@@ -2188,7 +2200,7 @@ export default function NotesPage() {
             { onConflict: "id" }
           );
           if (error) console.error("Error restoring new note:", error);
-          else st.needsInsert = false;
+          else getNoteWriteState(id).needsInsert = false;
         } else {
           const { error } = await supabase
             .from("notes")
