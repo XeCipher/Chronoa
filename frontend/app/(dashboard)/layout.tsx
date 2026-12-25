@@ -8,13 +8,6 @@ import SidebarNav from "@/components/ui/SidebarNav";
 import { useUiStore } from "@/store/uiStore";
 import { useTimerStore } from "@/store/timerStore";
 import { isValidHomeClockStyle } from "@/lib/clockStyles";
-import {
-  seedCachedAuth,
-  clearCachedAuth,
-  hasPendingOfflineNotes,
-  syncOfflineNotesQueue,
-  flushOfflineNotesKeepalive,
-} from "@/lib/notesSync";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import GlobalTimeWidget from "@/components/ui/GlobalTimeWidget";
 import { AiChatPanel } from "@/components/ai/AiChatWidget";
@@ -45,6 +38,7 @@ const clearUserCaches = () => {
     localStorage.removeItem("chronoa_cache_cal_sources");
     localStorage.removeItem("chronoa_cache_weather");
     localStorage.removeItem("chronoa_cache_weather_city");
+    localStorage.removeItem("chronoa_offline_queue");
   } catch (e) {}
 };
 
@@ -145,17 +139,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
+    } = supabase.auth.onAuthStateChange((event) => {
       if (event === "SIGNED_OUT") {
-        clearCachedAuth();
         clearUserCaches();
         if (window.location.pathname !== "/") {
           window.location.href = "/";
         }
-        return;
-      }
-      if (session?.user && session.access_token) {
-        seedCachedAuth(session);
       }
     });
     return () => subscription.unsubscribe();
@@ -305,7 +294,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       if (!isMounted) return;
 
       if (session?.user) {
-        seedCachedAuth(session);
         const currentUserId = session.user.id;
         cacheUserMetadata(session.user);
         setUserId(currentUserId);
@@ -343,7 +331,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             }
           }
           if (!user || error) {
-            clearCachedAuth();
             clearUserCaches();
             await supabase.auth.signOut();
             if (window.location.pathname !== "/") {
@@ -395,44 +382,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Flush any queued offline note/journal edits even after navigating away from /notes
-  useEffect(() => {
-    if (!userId) return;
-
-    const flushIfQueued = () => {
-      if (hasPendingOfflineNotes()) {
-        syncOfflineNotesQueue();
-      }
-    };
-
-    const handleVisible = () => {
-      if (document.visibilityState === "visible") {
-        flushIfQueued();
-      }
-    };
-
-    const handleUnload = () => {
-      if (hasPendingOfflineNotes()) {
-        flushOfflineNotesKeepalive();
-      }
-    };
-
-    flushIfQueued();
-    window.addEventListener("online", flushIfQueued);
-    window.addEventListener("focus", flushIfQueued);
-    document.addEventListener("visibilitychange", handleVisible);
-    window.addEventListener("pagehide", handleUnload);
-    window.addEventListener("beforeunload", handleUnload);
-
-    return () => {
-      window.removeEventListener("online", flushIfQueued);
-      window.removeEventListener("focus", flushIfQueued);
-      document.removeEventListener("visibilitychange", handleVisible);
-      window.removeEventListener("pagehide", handleUnload);
-      window.removeEventListener("beforeunload", handleUnload);
-    };
-  }, [userId]);
 
   useEffect(() => {
     if (!userId) return;

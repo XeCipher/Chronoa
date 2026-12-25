@@ -4,21 +4,6 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import React from "react";
 import { supabase } from "@/lib/supabase";
-import {
-  createSyncNonce,
-  seedCachedAuth,
-  clearCachedAuth,
-  getCachedAuth,
-  hasPendingOfflineNotes,
-  hasPendingOfflineNote,
-  enqueueOfflineNoteChange,
-  removeFromOfflineQueue,
-  removeNotesFromOfflineQueue,
-  syncOfflineNotesQueue,
-  flushOfflineNotesKeepalive,
-  getRecentlySyncedAt,
-  readOfflineQueue,
-} from "@/lib/notesSync";
 import DistractionFreeEditor from "@/components/notes/DistractionFreeEditor";
 import {
   Search,
@@ -44,10 +29,55 @@ import { usePathname } from "next/navigation";
 
 type Tab = "notes" | "journal";
 
+interface PendingNoteFields {
+  title?: string;
+  content?: string;
+  folder_id?: string | null;
+  updated_at: string;
+}
+
+interface PendingJournalFields {
+  content: string;
+  updated_at: string;
+}
+
+interface NoteWriteState {
+  inFlight: boolean;
+  needsInsert: boolean;
+  deleted: boolean;
+  failed: boolean;
+  failedPayload: PendingNoteFields | null;
+  pending: PendingNoteFields | null;
+  waiters: Array<(ok: boolean) => void>;
+  currentPromise: Promise<void> | null;
+  lifecyclePromise: Promise<void> | null;
+}
+
+interface JournalWriteState {
+  inFlight: boolean;
+  deleted: boolean;
+  failed: boolean;
+  failedPayload: PendingJournalFields | null;
+  pending: PendingJournalFields | null;
+  waiters: Array<(ok: boolean) => void>;
+  currentPromise: Promise<void> | null;
+  lifecyclePromise: Promise<void> | null;
+}
+
+interface BroadcastEntry {
+  timer: NodeJS.Timeout | null;
+  lastSentAt: number;
+  event: string;
+  payload: Record<string, any>;
+}
+
 const TABS: { id: Tab; label: string; icon: React.ElementType }[] = [
   { id: "notes", label: "Notes", icon: FileText },
   { id: "journal", label: "Journal", icon: BookOpen },
 ];
+
+const createClientId = () =>
+  `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -138,6 +168,9 @@ export default function NotesPage() {
   const journalsRef = useRef<any[]>([]);
   const trashRef = useRef<any[]>([]);
   const userIdRef = useRef<string | null>(null);
+  const notesTabRef = useRef(notesTab);
+  const isTrashOpenRef = useRef(notesTrashOpen);
+
   useEffect(() => {
     notesRef.current = notes;
   }, [notes]);
@@ -147,6 +180,12 @@ export default function NotesPage() {
   useEffect(() => {
     trashRef.current = trash;
   }, [trash]);
+  useEffect(() => {
+    notesTabRef.current = notesTab;
+  }, [notesTab]);
+  useEffect(() => {
+    isTrashOpenRef.current = notesTrashOpen;
+  }, [notesTrashOpen]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [editTitle, setEditTitle] = useState("");
@@ -215,11 +254,6 @@ export default function NotesPage() {
   const libScrollTopRef = useRef<number>(notesLibraryScrollTop);
   const hasRestoredLibScrollRef = useRef(false);
   const isCreatingNoteRef = useRef(false);
-  const titleSaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const titleBroadcastTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const lastTitleBroadcastAtRef = useRef<number>(0);
-  const titleFirstDirtyAtRef = useRef<number>(0);
-  const pendingTitleEditRef = useRef<{ id: string; title: string } | null>(null);
   const editTitleRef = useRef(editTitle);
   const selectedIdRef = useRef(selectedId);
   const closeTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -227,12 +261,18 @@ export default function NotesPage() {
   const titleTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const scrollContainerTouchRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
+  // In-memory per-item write serializers keep direct Supabase writes strictly ordered with zero delay
+  const noteWriteStatesRef = useRef<Map<string, NoteWriteState>>(new Map());
+  const journalWriteStatesRef = useRef<Map<string, JournalWriteState>>(new Map());
+  const lastLocalWriteAtRef = useRef<Map<string, number>>(new Map());
+
   // Realtime Broadcast & Channel Refs
-  const clientTabIdRef = useRef<string>(createSyncNonce());
+  const clientTabIdRef = useRef<string>(createClientId());
   const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const realtimeSubscribedRef = useRef(false);
   const realtimeUidRef = useRef<string | null>(null);
   const liveBroadcastStateRef = useRef<Map<string, { updated_at: string; receivedAt: number }>>(new Map());
+  const liveBroadcastQueueRef = useRef<Map<string, BroadcastEntry>>(new Map());
   const fetchDataRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -254,7 +294,6 @@ export default function NotesPage() {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user?.id) {
         userIdRef.current = session.user.id;
-        seedCachedAuth(session);
       }
     });
   }, []);
@@ -274,6 +313,73 @@ export default function NotesPage() {
     return () => clearTransitionTimers();
   }, [clearTransitionTimers]);
 
+  const getNoteWriteState = useCallback((id: string): NoteWriteState => {
+    let st = noteWriteStatesRef.current.get(id);
+    if (!st) {
+      st = {
+        inFlight: false,
+        needsInsert: false,
+        deleted: false,
+        failed: false,
+        failedPayload: null,
+        pending: null,
+        waiters: [],
+        currentPromise: null,
+        lifecyclePromise: null,
+      };
+      noteWriteStatesRef.current.set(id, st);
+    }
+    return st;
+  }, []);
+
+  const getJournalWriteState = useCallback((entryDate: string): JournalWriteState => {
+    let st = journalWriteStatesRef.current.get(entryDate);
+    if (!st) {
+      st = {
+        inFlight: false,
+        deleted: false,
+        failed: false,
+        failedPayload: null,
+        pending: null,
+        waiters: [],
+        currentPromise: null,
+        lifecyclePromise: null,
+      };
+      journalWriteStatesRef.current.set(entryDate, st);
+    }
+    return st;
+  }, []);
+
+  const resolveUserId = useCallback(async (): Promise<string | null> => {
+    if (userIdRef.current) return userIdRef.current;
+
+    try {
+      const {
+        data: { session },
+      } = await withSessionTimeout(supabase.auth.getSession());
+      if (session?.user?.id) {
+        userIdRef.current = session.user.id;
+        return session.user.id;
+      }
+    } catch {
+      // Fall through to getUser
+    }
+
+    try {
+      const {
+        data: { user },
+      } = await withSessionTimeout(supabase.auth.getUser());
+      if (user?.id) {
+        userIdRef.current = user.id;
+        return user.id;
+      }
+    } catch {
+      // Unresolved right now
+    }
+
+    return null;
+  }, []);
+
   const broadcastSync = useCallback((event: string, payload: Record<string, any>) => {
     const ch = realtimeChannelRef.current;
     if (!ch || !realtimeSubscribedRef.current) return;
@@ -289,6 +395,315 @@ export default function NotesPage() {
       },
     }).catch(() => {});
   }, []);
+
+  const scheduleItemBroadcast = useCallback(
+    (key: string, event: string, payload: Record<string, any>, immediate = false) => {
+      const existing = liveBroadcastQueueRef.current.get(key) || {
+        timer: null,
+        lastSentAt: 0,
+        event,
+        payload,
+      };
+      existing.event = event;
+      existing.payload = payload;
+
+      const elapsed = Date.now() - existing.lastSentAt;
+      if (immediate || elapsed >= 150) {
+        if (existing.timer) {
+          clearTimeout(existing.timer);
+          existing.timer = null;
+        }
+        existing.lastSentAt = Date.now();
+        liveBroadcastQueueRef.current.set(key, existing);
+        broadcastSync(event, payload);
+      } else {
+        liveBroadcastQueueRef.current.set(key, existing);
+        if (!existing.timer) {
+          existing.timer = setTimeout(() => {
+            const entry = liveBroadcastQueueRef.current.get(key);
+            if (!entry) return;
+            entry.timer = null;
+            entry.lastSentAt = Date.now();
+            broadcastSync(entry.event, entry.payload);
+          }, 150 - elapsed);
+        }
+      }
+    },
+    [broadcastSync]
+  );
+
+  const cancelItemBroadcast = useCallback((key: string) => {
+    const existing = liveBroadcastQueueRef.current.get(key);
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+      existing.timer = null;
+    }
+    liveBroadcastQueueRef.current.delete(key);
+  }, []);
+
+  const flushAllItemBroadcasts = useCallback(() => {
+    liveBroadcastQueueRef.current.forEach((entry) => {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        entry.lastSentAt = Date.now();
+        broadcastSync(entry.event, entry.payload);
+      }
+    });
+  }, [broadcastSync]);
+
+  const broadcastNoteUpsert = useCallback(
+    (id: string, patch: Record<string, any>, immediate = false) => {
+      const key = `notes:${id}`;
+      const prevEntry = liveBroadcastQueueRef.current.get(key);
+      const currNote = notesRef.current.find((n) => n.id === id);
+      const mergedNote = {
+        id,
+        user_id: currNote?.user_id || userIdRef.current,
+        title: currNote?.title,
+        folder_id: currNote?.folder_id ?? null,
+        ...(prevEntry?.timer ? prevEntry.payload?.note : {}),
+        ...patch,
+      };
+      scheduleItemBroadcast(key, "note-upsert", { note: mergedNote }, immediate);
+    },
+    [scheduleItemBroadcast]
+  );
+
+  const broadcastJournalUpsert = useCallback(
+    (entryDate: string, patch: Record<string, any>, immediate = false) => {
+      const key = `journal:${entryDate}`;
+      const prevEntry = liveBroadcastQueueRef.current.get(key);
+      const mergedJournal = {
+        entry_date: entryDate,
+        ...(prevEntry?.timer ? prevEntry.payload?.journal : {}),
+        ...patch,
+      };
+      scheduleItemBroadcast(key, "journal-upsert", { journal: mergedJournal }, immediate);
+    },
+    [scheduleItemBroadcast]
+  );
+
+  const drainNoteQueue = useCallback(
+    (id: string) => {
+      const st = getNoteWriteState(id);
+      if (st.inFlight) return;
+
+      st.inFlight = true;
+      const run = async () => {
+        try {
+          const pendingLifecycle = st.lifecyclePromise;
+          if (pendingLifecycle) {
+            await pendingLifecycle;
+          }
+
+          while (st.pending && !st.deleted) {
+            const payload = st.pending;
+            st.pending = null;
+            const waitersForBatch = st.waiters;
+            st.waiters = [];
+
+            const uid = await resolveUserId();
+            let ok = false;
+
+            if (uid) {
+              lastLocalWriteAtRef.current.set(`notes:${id}`, Date.now());
+              if (st.needsInsert) {
+                const { error } = await supabase.from("notes").upsert(
+                  {
+                    id,
+                    user_id: uid,
+                    title: payload.title ?? "New Note",
+                    content: payload.content ?? "<p></p>",
+                    folder_id: payload.folder_id ?? null,
+                    updated_at: payload.updated_at,
+                    deleted_at: null,
+                  },
+                  { onConflict: "id" }
+                );
+                ok = !error;
+                if (ok) {
+                  st.needsInsert = false;
+                } else {
+                  console.error("Error saving new note:", error);
+                }
+              } else {
+                const updateBody: Record<string, any> = {
+                  updated_at: payload.updated_at,
+                };
+                if (payload.title !== undefined) updateBody.title = payload.title;
+                if (payload.content !== undefined) updateBody.content = payload.content;
+                if (payload.folder_id !== undefined) updateBody.folder_id = payload.folder_id;
+
+                const { error } = await supabase
+                  .from("notes")
+                  .update(updateBody)
+                  .eq("id", id)
+                  .eq("user_id", uid);
+                ok = !error;
+                if (error) {
+                  console.error("Error updating note:", error);
+                }
+              }
+            }
+
+            if (ok) {
+              lastLocalWriteAtRef.current.set(`notes:${id}`, Date.now());
+              st.failed = false;
+              st.failedPayload = null;
+            } else if (!st.deleted) {
+              st.failed = true;
+              if (st.pending) {
+                st.pending = {
+                  ...payload,
+                  ...st.pending,
+                };
+              } else {
+                st.failedPayload = payload;
+              }
+            }
+
+            waitersForBatch.forEach((resolve) => resolve(ok));
+          }
+        } finally {
+          st.inFlight = false;
+          st.currentPromise = null;
+          if (st.pending && !st.deleted) {
+            drainNoteQueue(id);
+          } else if (st.waiters.length > 0) {
+            const remaining = st.waiters;
+            st.waiters = [];
+            remaining.forEach((resolve) => resolve(!st.deleted && !st.failed));
+          }
+        }
+      };
+
+      st.currentPromise = run();
+    },
+    [getNoteWriteState, resolveUserId]
+  );
+
+  const enqueueNoteWrite = useCallback(
+    (id: string, fields: PendingNoteFields, isNew = false): Promise<boolean> => {
+      const st = getNoteWriteState(id);
+      if (isNew) {
+        st.deleted = false;
+        st.needsInsert = true;
+        st.failed = false;
+        st.failedPayload = null;
+      }
+      if (st.deleted) return Promise.resolve(false);
+
+      st.pending = {
+        ...(st.failedPayload || {}),
+        ...(st.pending || {}),
+        ...fields,
+      };
+      lastLocalWriteAtRef.current.set(`notes:${id}`, Date.now());
+
+      return new Promise<boolean>((resolve) => {
+        st.waiters.push(resolve);
+        drainNoteQueue(id);
+      });
+    },
+    [getNoteWriteState, drainNoteQueue]
+  );
+
+  const drainJournalQueue = useCallback(
+    (entryDate: string) => {
+      const st = getJournalWriteState(entryDate);
+      if (st.inFlight) return;
+
+      st.inFlight = true;
+      const run = async () => {
+        try {
+          const pendingLifecycle = st.lifecyclePromise;
+          if (pendingLifecycle) {
+            await pendingLifecycle;
+          }
+
+          while (st.pending && !st.deleted) {
+            const payload = st.pending;
+            st.pending = null;
+            const waitersForBatch = st.waiters;
+            st.waiters = [];
+
+            const uid = await resolveUserId();
+            let ok = false;
+
+            if (uid) {
+              lastLocalWriteAtRef.current.set(`journal:${entryDate}`, Date.now());
+              const { error } = await supabase.from("journal_entries").upsert(
+                {
+                  user_id: uid,
+                  entry_date: entryDate,
+                  content: payload.content,
+                  updated_at: payload.updated_at,
+                  deleted_at: null,
+                },
+                { onConflict: "user_id,entry_date" }
+              );
+              ok = !error;
+              if (error) {
+                console.error("Error saving journal entry:", error);
+              }
+            }
+
+            if (ok) {
+              lastLocalWriteAtRef.current.set(`journal:${entryDate}`, Date.now());
+              st.failed = false;
+              st.failedPayload = null;
+            } else if (!st.deleted) {
+              st.failed = true;
+              if (st.pending) {
+                st.pending = {
+                  ...payload,
+                  ...st.pending,
+                };
+              } else {
+                st.failedPayload = payload;
+              }
+            }
+
+            waitersForBatch.forEach((resolve) => resolve(ok));
+          }
+        } finally {
+          st.inFlight = false;
+          st.currentPromise = null;
+          if (st.pending && !st.deleted) {
+            drainJournalQueue(entryDate);
+          } else if (st.waiters.length > 0) {
+            const remaining = st.waiters;
+            st.waiters = [];
+            remaining.forEach((resolve) => resolve(!st.deleted && !st.failed));
+          }
+        }
+      };
+
+      st.currentPromise = run();
+    },
+    [getJournalWriteState, resolveUserId]
+  );
+
+  const enqueueJournalWrite = useCallback(
+    (entryDate: string, fields: PendingJournalFields): Promise<boolean> => {
+      const st = getJournalWriteState(entryDate);
+      if (st.deleted) return Promise.resolve(false);
+
+      st.pending = {
+        ...(st.failedPayload || {}),
+        ...(st.pending || {}),
+        ...fields,
+      };
+      lastLocalWriteAtRef.current.set(`journal:${entryDate}`, Date.now());
+
+      return new Promise<boolean>((resolve) => {
+        st.waiters.push(resolve);
+        drainJournalQueue(entryDate);
+      });
+    },
+    [getJournalWriteState, drainJournalQueue]
+  );
 
   const prevNotesTab = useRef(notesTab);
   useEffect(() => {
@@ -438,80 +853,28 @@ export default function NotesPage() {
       const existingNote = notesRef.current.find((n) => n.id === targetId);
       if (!existingNote) return;
 
+      const st = noteWriteStatesRef.current.get(targetId);
+      if (st?.deleted) return;
+
       const t = rawTitle.trim() || "Untitled";
-      const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === targetId);
-      if (existingNote.title === t && (!queued || queued.title === t)) return;
+      const latestKnownTitle =
+        st?.pending?.title ??
+        st?.failedPayload?.title ??
+        existingNote.title;
+      if (latestKnownTitle === t && !st?.failed) return;
 
       const updatedNow = new Date().toISOString();
-      setNotes((prev) => {
-        const next = prev.map((n) => (n.id === targetId ? { ...n, title: t, updated_at: updatedNow } : n));
-        localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
-        return next;
-      });
-
-      broadcastSync("note-upsert", {
-        note: {
-          id: targetId,
-          user_id: existingNote.user_id || userIdRef.current,
-          title: t,
-          folder_id:
-            queued && queued.folder_id !== undefined
-              ? queued.folder_id
-              : existingNote.folder_id ?? null,
-          updated_at: updatedNow,
-        },
-      });
-
-      // Read any un-synced content/folder already queued in the same tick so we don't clobber it
-      enqueueOfflineNoteChange({
-        type: "notes",
-        id: targetId,
-        content: queued ? queued.content : existingNote.content || "<p></p>",
-        title: t,
-        folder_id:
-          queued && queued.folder_id !== undefined
-            ? queued.folder_id
-            : existingNote.folder_id ?? null,
-        updated_at: updatedNow,
-      });
-      syncOfflineNotesQueue();
+      setNotes((prev) => prev.map((n) => (n.id === targetId ? { ...n, title: t, updated_at: updatedNow } : n)));
+      broadcastNoteUpsert(targetId, { title: t, updated_at: updatedNow });
+      enqueueNoteWrite(targetId, { title: t, updated_at: updatedNow });
     },
-    [broadcastSync]
+    [broadcastNoteUpsert, enqueueNoteWrite]
   );
 
-  const flushPendingTitleSave = useCallback(() => {
-    if (titleBroadcastTimerRef.current) {
-      clearTimeout(titleBroadcastTimerRef.current);
-      titleBroadcastTimerRef.current = null;
-    }
-    if (titleSaveTimeoutRef.current) {
-      clearTimeout(titleSaveTimeoutRef.current);
-      titleSaveTimeoutRef.current = null;
-    }
-    titleFirstDirtyAtRef.current = 0;
-    const pending = pendingTitleEditRef.current;
-    if (pending) {
-      pendingTitleEditRef.current = null;
-      commitNoteTitle(pending.title, pending.id);
-    }
-  }, [commitNoteTitle]);
-
-  const updateNoteTitle = useCallback(() => {
-    if (titleBroadcastTimerRef.current) {
-      clearTimeout(titleBroadcastTimerRef.current);
-      titleBroadcastTimerRef.current = null;
-    }
-    if (titleSaveTimeoutRef.current) {
-      clearTimeout(titleSaveTimeoutRef.current);
-      titleSaveTimeoutRef.current = null;
-    }
-    titleFirstDirtyAtRef.current = 0;
-    pendingTitleEditRef.current = null;
-    commitNoteTitle(editTitleRef.current, selectedIdRef.current);
-  }, [commitNoteTitle]);
-
   const handleCloseMobileEditor = useCallback(() => {
-    updateNoteTitle();
+    if (notesTab === "notes" && !isTrashOpen && selectedIdRef.current) {
+      commitNoteTitle(editTitleRef.current, selectedIdRef.current);
+    }
     (document.activeElement as HTMLElement)?.blur();
 
     if (hydrateTimerRef.current) {
@@ -533,7 +896,7 @@ export default function NotesPage() {
       setIsEditorHydrated(false);
       setNoteToFocus(null);
     }, 360);
-  }, [updateNoteTitle, setIsListVisible, setSelectedId]);
+  }, [notesTab, isTrashOpen, commitNoteTitle, setIsListVisible, setSelectedId]);
 
   // Global Escape Key Listener for Exiting Fullscreen & Navigating Back
   useEffect(() => {
@@ -611,7 +974,6 @@ export default function NotesPage() {
       resetTabToMain(id);
       return;
     }
-    flushPendingTitleSave();
     clearTransitionTimers();
     setIsClosingMobile(false);
     setNotesTab(id);
@@ -653,43 +1015,6 @@ export default function NotesPage() {
     }
   }, []);
 
-  const resolveUserId = useCallback(async (): Promise<string | null> => {
-    if (userIdRef.current) return userIdRef.current;
-
-    const cached = getCachedAuth();
-    if (cached?.userId) {
-      userIdRef.current = cached.userId;
-      return cached.userId;
-    }
-
-    try {
-      const {
-        data: { session },
-      } = await withSessionTimeout(supabase.auth.getSession());
-      if (session?.user?.id) {
-        userIdRef.current = session.user.id;
-        seedCachedAuth(session);
-        return session.user.id;
-      }
-    } catch {
-      // Fall through to getUser
-    }
-
-    try {
-      const {
-        data: { user },
-      } = await withSessionTimeout(supabase.auth.getUser());
-      if (user?.id) {
-        userIdRef.current = user.id;
-        return user.id;
-      }
-    } catch {
-      // Unresolved right now
-    }
-
-    return null;
-  }, []);
-
   const fetchData = useCallback(
     async (force = false) => {
       const now = Date.now();
@@ -697,8 +1022,6 @@ export default function NotesPage() {
       lastFetchRef.current = now;
 
       const fetchSeq = ++fetchSeqRef.current;
-
-      await syncOfflineNotesQueue();
 
       const uid = await resolveUserId();
       if (!uid) {
@@ -720,9 +1043,6 @@ export default function NotesPage() {
 
       if (fetchSeq !== fetchSeqRef.current) return;
 
-      const remainingQueue = readOfflineQueue();
-      let needsFollowUpSync = false;
-
       // Expire stale broadcast markers after 8s so DB state eventually remains authoritative
       liveBroadcastStateRef.current.forEach((meta, key) => {
         if (Date.now() - meta.receivedAt > 8000) {
@@ -731,32 +1051,25 @@ export default function NotesPage() {
       });
 
       if (!nData.error && nData.data) {
-        let newNotes = nData.data;
-        const pendingNoteItems = remainingQueue.filter((q) => q.type === "notes");
+        let newNotes = nData.data.filter((n: any) => !noteWriteStatesRef.current.get(n.id)?.deleted);
         const seenNoteIds = new Set(newNotes.map((n: any) => n.id));
         const trashedIds = new Set(!tData.error && tData.data ? tData.data.map((t: any) => t.id) : []);
 
         newNotes = newNotes.map((n: any) => {
-          const pending = pendingNoteItems.find((p) => p.id === n.id);
-          if (pending) {
-            return {
-              ...n,
-              content: pending.content,
-              updated_at: pending.updated_at,
-              ...(pending.title !== undefined ? { title: pending.title } : {}),
-              ...(pending.folder_id !== undefined ? { folder_id: pending.folder_id } : {}),
-            };
-          }
-
+          const st = noteWriteStatesRef.current.get(n.id);
+          const hasActiveWrite = Boolean(st && (st.inFlight || st.pending || st.failed || st.lifecyclePromise));
           const liveMeta = liveBroadcastStateRef.current.get(`notes:${n.id}`);
-          const recentLocalSync = getRecentlySyncedAt("notes", n.id) >= queryStartedAt;
-          if (liveMeta || recentLocalSync) {
+          const recentLocalWrite = (lastLocalWriteAtRef.current.get(`notes:${n.id}`) || 0) >= queryStartedAt;
+
+          if (hasActiveWrite || liveMeta || recentLocalWrite) {
             const localCopy = notesRef.current.find((ln) => ln.id === n.id);
             if (localCopy) {
+              if (st && (st.inFlight || st.pending || st.failed)) {
+                return localCopy;
+              }
               const localMs = new Date(localCopy.updated_at || 0).getTime();
               const serverMs = new Date(n.updated_at || 0).getTime();
               if (localMs > serverMs) {
-                if (recentLocalSync) needsFollowUpSync = true;
                 return localCopy;
               }
               if (liveMeta && serverMs >= new Date(liveMeta.updated_at).getTime()) {
@@ -768,25 +1081,21 @@ export default function NotesPage() {
           return n;
         });
 
-        pendingNoteItems.forEach((p) => {
-          if (p.isNew && !seenNoteIds.has(p.id) && !trashedIds.has(p.id)) {
-            seenNoteIds.add(p.id);
-            newNotes.unshift({
-              id: p.id,
-              user_id: uid,
-              title: p.title ?? "New Note",
-              content: p.content ?? "<p></p>",
-              folder_id: p.folder_id ?? null,
-              updated_at: p.updated_at,
-              deleted_at: null,
-            });
+        noteWriteStatesRef.current.forEach((st, noteId) => {
+          if (st.deleted || seenNoteIds.has(noteId) || trashedIds.has(noteId)) return;
+          if (st.needsInsert || st.inFlight || st.pending || st.failed) {
+            const localCopy = notesRef.current.find((ln) => ln.id === noteId);
+            if (localCopy) {
+              seenNoteIds.add(noteId);
+              newNotes.unshift(localCopy);
+            }
           }
         });
 
         liveBroadcastStateRef.current.forEach((meta, key) => {
           if (!key.startsWith("notes:")) return;
           const noteId = key.slice(6);
-          if (seenNoteIds.has(noteId) || trashedIds.has(noteId)) return;
+          if (seenNoteIds.has(noteId) || trashedIds.has(noteId) || noteWriteStatesRef.current.get(noteId)?.deleted) return;
           const localCopy = notesRef.current.find((ln) => ln.id === noteId);
           if (localCopy && Date.now() - meta.receivedAt <= 8000) {
             seenNoteIds.add(noteId);
@@ -804,12 +1113,14 @@ export default function NotesPage() {
 
       if (!jData.error && jData.data) {
         const todayStr = getLocalYYYYMMDD(new Date());
-        let jList = jData.data;
+        let jList = jData.data.filter((j: any) => !journalWriteStatesRef.current.get(j.entry_date)?.deleted);
 
         const emptyJournals = jList.filter((j: any) => {
           if (j.entry_date === todayStr) return false;
-          if (remainingQueue.some((q) => q.type === "journal" && q.id === j.entry_date)) return false;
-          if (getRecentlySyncedAt("journal", j.entry_date) >= queryStartedAt) return false;
+          if (!isTrashOpenRef.current && notesTabRef.current === "journal" && selectedIdRef.current === j.entry_date) return false;
+          const st = journalWriteStatesRef.current.get(j.entry_date);
+          if (st && (st.inFlight || st.pending || st.failed || st.lifecyclePromise)) return false;
+          if ((lastLocalWriteAtRef.current.get(`journal:${j.entry_date}`) || 0) >= queryStartedAt) return false;
           if (liveBroadcastStateRef.current.has(`journal:${j.entry_date}`)) return false;
           const plain = (j.content || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, "").trim();
           return plain === "";
@@ -821,28 +1132,21 @@ export default function NotesPage() {
           jList = jList.filter((j: any) => !emptyJournals.includes(j));
         }
 
-        const pendingJournalItems = remainingQueue.filter((q) => q.type === "journal");
-        if (pendingJournalItems.length > 0) {
-          pendingJournalItems.forEach((p) => {
-            const idx = jList.findIndex((j: any) => j.entry_date === p.id);
-            if (idx >= 0) {
-              jList[idx] = { ...jList[idx], content: p.content, updated_at: p.updated_at };
-            } else {
-              jList.unshift({ entry_date: p.id, content: p.content, updated_at: p.updated_at });
-            }
-          });
-        }
-
         jList = jList.map((j: any) => {
+          const st = journalWriteStatesRef.current.get(j.entry_date);
+          const hasActiveWrite = Boolean(st && (st.inFlight || st.pending || st.failed || st.lifecyclePromise));
           const liveMeta = liveBroadcastStateRef.current.get(`journal:${j.entry_date}`);
-          const recentLocalSync = getRecentlySyncedAt("journal", j.entry_date) >= queryStartedAt;
-          if (liveMeta || recentLocalSync) {
+          const recentLocalWrite = (lastLocalWriteAtRef.current.get(`journal:${j.entry_date}`) || 0) >= queryStartedAt;
+
+          if (hasActiveWrite || liveMeta || recentLocalWrite) {
             const localCopy = journalsRef.current.find((lj) => lj.entry_date === j.entry_date);
             if (localCopy) {
+              if (st && (st.inFlight || st.pending || st.failed)) {
+                return localCopy;
+              }
               const localMs = new Date(localCopy.updated_at || 0).getTime();
               const serverMs = new Date(j.updated_at || 0).getTime();
               if (localMs > serverMs) {
-                if (recentLocalSync) needsFollowUpSync = true;
                 return localCopy;
               }
               if (liveMeta && serverMs >= new Date(liveMeta.updated_at).getTime()) {
@@ -854,10 +1158,23 @@ export default function NotesPage() {
         });
 
         const seenDates = new Set(jList.map((j: any) => j.entry_date));
+        const trashedDates = new Set(!jTrashData.error && jTrashData.data ? jTrashData.data.map((t: any) => t.entry_date) : []);
+
+        journalWriteStatesRef.current.forEach((st, entryDate) => {
+          if (st.deleted || seenDates.has(entryDate) || trashedDates.has(entryDate)) return;
+          if (st.inFlight || st.pending || st.failed) {
+            const localCopy = journalsRef.current.find((lj) => lj.entry_date === entryDate);
+            if (localCopy) {
+              seenDates.add(entryDate);
+              jList.unshift(localCopy);
+            }
+          }
+        });
+
         liveBroadcastStateRef.current.forEach((meta, key) => {
           if (!key.startsWith("journal:")) return;
           const entryDate = key.slice(8);
-          if (seenDates.has(entryDate)) return;
+          if (seenDates.has(entryDate) || trashedDates.has(entryDate) || journalWriteStatesRef.current.get(entryDate)?.deleted) return;
           const localCopy = journalsRef.current.find((lj) => lj.entry_date === entryDate);
           if (localCopy && Date.now() - meta.receivedAt <= 8000) {
             seenDates.add(entryDate);
@@ -875,10 +1192,18 @@ export default function NotesPage() {
       if (!tData.error && !jTrashData.error) {
         const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
         const validTrashNotes = (tData.data || [])
-          .filter((note: any) => new Date(note.deleted_at) > thirtyDaysAgo)
+          .filter((note: any) => {
+            if (new Date(note.deleted_at) <= thirtyDaysAgo) return false;
+            const st = noteWriteStatesRef.current.get(note.id);
+            return !(st && st.lifecyclePromise && !st.deleted);
+          })
           .map((n: any) => ({ ...n, isJournal: false }));
         const validTrashJournals = (jTrashData.data || [])
-          .filter((j: any) => new Date(j.deleted_at) > thirtyDaysAgo)
+          .filter((j: any) => {
+            if (new Date(j.deleted_at) <= thirtyDaysAgo) return false;
+            const st = journalWriteStatesRef.current.get(j.entry_date);
+            return !(st && st.lifecyclePromise && !st.deleted);
+          })
           .map((j: any) => ({ ...j, isJournal: true }));
 
         const combinedTrash = [...validTrashNotes, ...validTrashJournals].sort(
@@ -890,12 +1215,6 @@ export default function NotesPage() {
 
       setLoading(false);
       setHasFetchedServer(true);
-
-      if (needsFollowUpSync) {
-        setTimeout(() => {
-          fetchData(true);
-        }, 250);
-      }
     },
     [resolveUserId]
   );
@@ -932,12 +1251,8 @@ export default function NotesPage() {
       if (!payload || payload.senderId === clientTabIdRef.current || !payload.note?.id) return;
       const incoming = payload.note;
 
-      const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === incoming.id);
-      if (queued) {
-        const queuedMs = new Date(queued.updated_at || 0).getTime();
-        const incomingMs = new Date(incoming.updated_at || 0).getTime();
-        if (queuedMs >= incomingMs) return;
-      }
+      const st = noteWriteStatesRef.current.get(incoming.id);
+      if (st && (st.inFlight || st.pending || st.failed || st.deleted)) return;
 
       liveBroadcastStateRef.current.set(`notes:${incoming.id}`, {
         updated_at: incoming.updated_at || new Date().toISOString(),
@@ -952,8 +1267,10 @@ export default function NotesPage() {
           const incomingMs = new Date(incoming.updated_at || 0).getTime();
           if (existingMs > incomingMs) return prev;
 
-          const allowTitleUpdate =
-            incoming.title !== undefined && pendingTitleEditRef.current?.id !== incoming.id;
+          const isEditingThisTitle =
+            selectedIdRef.current === incoming.id &&
+            document.activeElement?.getAttribute("data-note-title-input") === "true";
+          const allowTitleUpdate = incoming.title !== undefined && !isEditingThisTitle;
 
           const merged = {
             ...existing,
@@ -985,12 +1302,8 @@ export default function NotesPage() {
       if (!payload || payload.senderId === clientTabIdRef.current || !payload.journal?.entry_date) return;
       const incoming = payload.journal;
 
-      const queued = readOfflineQueue().find((q) => q.type === "journal" && q.id === incoming.entry_date);
-      if (queued) {
-        const queuedMs = new Date(queued.updated_at || 0).getTime();
-        const incomingMs = new Date(incoming.updated_at || 0).getTime();
-        if (queuedMs >= incomingMs) return;
-      }
+      const st = journalWriteStatesRef.current.get(incoming.entry_date);
+      if (st && (st.inFlight || st.pending || st.failed || st.deleted)) return;
 
       liveBroadcastStateRef.current.set(`journal:${incoming.entry_date}`, {
         updated_at: incoming.updated_at || new Date().toISOString(),
@@ -1032,6 +1345,12 @@ export default function NotesPage() {
       const { id, isJournal, deleted_at } = payload;
 
       if (isJournal) {
+        cancelItemBroadcast(`journal:${id}`);
+        const st = getJournalWriteState(id);
+        st.deleted = true;
+        st.pending = null;
+        st.failed = false;
+        st.failedPayload = null;
         liveBroadcastStateRef.current.delete(`journal:${id}`);
         const existing = journalsRef.current.find((j) => j.entry_date === id);
         setJournals((prev) => prev.filter((j) => j.entry_date !== id));
@@ -1042,6 +1361,12 @@ export default function NotesPage() {
           });
         }
       } else {
+        cancelItemBroadcast(`notes:${id}`);
+        const st = getNoteWriteState(id);
+        st.deleted = true;
+        st.pending = null;
+        st.failed = false;
+        st.failedPayload = null;
         liveBroadcastStateRef.current.delete(`notes:${id}`);
         const existing = notesRef.current.find((n) => n.id === id);
         setNotes((prev) => prev.filter((n) => n.id !== id));
@@ -1061,6 +1386,12 @@ export default function NotesPage() {
 
       setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== id));
       if (item.isJournal) {
+        const st = journalWriteStatesRef.current.get(id);
+        if (st) {
+          st.deleted = false;
+          st.failed = false;
+          st.failedPayload = null;
+        }
         setJournals((prev) => {
           if (prev.some((j) => j.entry_date === id)) return prev;
           return [{ ...item, deleted_at: null }, ...prev].sort(
@@ -1068,6 +1399,12 @@ export default function NotesPage() {
           );
         });
       } else {
+        const st = noteWriteStatesRef.current.get(id);
+        if (st) {
+          st.deleted = false;
+          st.failed = false;
+          st.failedPayload = null;
+        }
         setNotes((prev) => {
           if (prev.some((n) => n.id === id)) return prev;
           return [{ ...item, deleted_at: null }, ...prev].sort(
@@ -1079,12 +1416,35 @@ export default function NotesPage() {
 
     const handleRemoteItemDeleted = (payload: any) => {
       if (!payload || payload.senderId === clientTabIdRef.current || !payload.id) return;
+      const isJournal = Boolean(payload.isJournal);
+      cancelItemBroadcast(`${isJournal ? "journal" : "notes"}:${payload.id}`);
+      const st = isJournal
+        ? getJournalWriteState(payload.id)
+        : getNoteWriteState(payload.id);
+      st.deleted = true;
+      st.pending = null;
+      st.failed = false;
+      st.failedPayload = null;
       setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== payload.id));
     };
 
     const handleRemoteTrashEmptied = (payload: any) => {
       if (!payload || payload.senderId === clientTabIdRef.current) return;
-      setTrash((prev) => prev.filter((t) => t.isJournal !== Boolean(payload.isJournal)));
+      const isJournal = Boolean(payload.isJournal);
+      trashRef.current
+        .filter((t) => t.isJournal === isJournal)
+        .forEach((t) => {
+          const itemId = t.entry_date || t.id;
+          cancelItemBroadcast(`${isJournal ? "journal" : "notes"}:${itemId}`);
+          const st = isJournal
+            ? getJournalWriteState(itemId)
+            : getNoteWriteState(itemId);
+          st.deleted = true;
+          st.pending = null;
+          st.failed = false;
+          st.failedPayload = null;
+        });
+      setTrash((prev) => prev.filter((t) => t.isJournal !== isJournal));
     };
 
     const ensureRealtimeChannel = async (
@@ -1104,23 +1464,17 @@ export default function NotesPage() {
         let accessToken = overrideAccessToken || null;
 
         if (!uid || !accessToken) {
-          const cached = getCachedAuth();
-          if (cached?.userId && cached.accessToken && Date.now() < cached.expiresAtMs - 30000) {
-            uid = uid || cached.userId;
-            accessToken = accessToken || cached.accessToken;
-          } else {
-            try {
-              const {
-                data: { session },
-              } = await withSessionTimeout(supabase.auth.getSession());
-              if (session?.user?.id) {
-                seedCachedAuth(session);
-                uid = uid || session.user.id;
-                accessToken = accessToken || session.access_token || null;
-              }
-            } catch {
-              // Fall back to cached userId below if available
+          try {
+            const {
+              data: { session },
+            } = await withSessionTimeout(supabase.auth.getSession());
+            if (session?.user?.id) {
+              userIdRef.current = session.user.id;
+              uid = uid || session.user.id;
+              accessToken = accessToken || session.access_token || null;
             }
+          } catch {
+            // Fall back to userIdRef below if available
           }
         }
 
@@ -1207,7 +1561,7 @@ export default function NotesPage() {
               if (reconnectTimer) clearTimeout(reconnectTimer);
               reconnectTimer = setTimeout(() => {
                 reconnectTimer = null;
-                if (isMounted && navigator.onLine) {
+                if (isMounted) {
                   ensureRealtimeChannel(true);
                   fetchDataRef.current(true);
                 }
@@ -1226,20 +1580,13 @@ export default function NotesPage() {
     fetchDataRef.current(true);
     ensureRealtimeChannel(true);
 
-    const handleOnline = async () => {
-      await syncOfflineNotesQueue();
+    const handleOnline = () => {
       ensureRealtimeChannel(true);
       fetchDataRef.current(true);
     };
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        flushPendingTitleSave();
-        syncOfflineNotesQueue();
-      } else if (document.visibilityState === "visible") {
-        if (hasPendingOfflineNotes()) {
-          syncOfflineNotesQueue();
-        }
+      if (document.visibilityState === "visible") {
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1249,9 +1596,6 @@ export default function NotesPage() {
 
     const handleFocus = () => {
       if (document.visibilityState === "visible") {
-        if (hasPendingOfflineNotes()) {
-          syncOfflineNotesQueue();
-        }
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1261,9 +1605,6 @@ export default function NotesPage() {
 
     const handlePageShow = () => {
       if (document.visibilityState === "visible") {
-        if (hasPendingOfflineNotes()) {
-          syncOfflineNotesQueue();
-        }
         ensureRealtimeChannel(false);
         if (Date.now() - lastFetchRef.current > 400) {
           fetchDataRef.current(true);
@@ -1271,24 +1612,14 @@ export default function NotesPage() {
       }
     };
 
-    const handleUnload = () => {
-      flushPendingTitleSave();
-      flushOfflineNotesKeepalive();
-    };
-
     window.addEventListener("online", handleOnline);
     window.addEventListener("focus", handleFocus);
     window.addEventListener("pageshow", handlePageShow);
-    window.addEventListener("pagehide", handleUnload);
-    window.addEventListener("beforeunload", handleUnload);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     // Gentle visible-tab sync fallback in case a mobile WebSocket silently disconnects
     const interval = setInterval(() => {
-      if (document.visibilityState === "visible" && navigator.onLine) {
-        if (hasPendingOfflineNotes()) {
-          syncOfflineNotesQueue();
-        }
+      if (document.visibilityState === "visible") {
         ensureRealtimeChannel(false);
         fetchDataRef.current(false);
       }
@@ -1298,12 +1629,11 @@ export default function NotesPage() {
       data: { subscription: authSub },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === "SIGNED_OUT") {
-        clearCachedAuth();
+        userIdRef.current = null;
         return;
       }
 
-      if (session?.user?.id && session.access_token) {
-        seedCachedAuth(session);
+      if (session?.user?.id) {
         userIdRef.current = session.user.id;
       }
 
@@ -1334,12 +1664,10 @@ export default function NotesPage() {
 
     return () => {
       isMounted = false;
-      flushPendingTitleSave();
+      flushAllItemBroadcasts();
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("focus", handleFocus);
       window.removeEventListener("pageshow", handlePageShow);
-      window.removeEventListener("pagehide", handleUnload);
-      window.removeEventListener("beforeunload", handleUnload);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(interval);
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -1353,16 +1681,21 @@ export default function NotesPage() {
       }
       authSub.unsubscribe();
     };
-  }, [flushPendingTitleSave, resolveUserId]);
+  }, [resolveUserId, cancelItemBroadcast, flushAllItemBroadcasts, getNoteWriteState, getJournalWriteState]);
 
+  // Debounce read-cache updates so rapid typing never stalls on synchronous JSON serialization
   useEffect(() => {
-    if (!loading) {
-      localStorage.setItem("chronoa_cache_notes", JSON.stringify(notes));
-      localStorage.setItem("chronoa_cache_journals", JSON.stringify(journals));
-      localStorage.setItem("chronoa_cache_trash", JSON.stringify(trash));
-      localStorage.setItem("chronoa_cache_folders", JSON.stringify(folders));
-    }
-  }, [notes, journals, trash, folders, loading]);
+    if (loading || !hasFetchedServer) return;
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem("chronoa_cache_notes", JSON.stringify(notes));
+        localStorage.setItem("chronoa_cache_journals", JSON.stringify(journals));
+        localStorage.setItem("chronoa_cache_trash", JSON.stringify(trash));
+        localStorage.setItem("chronoa_cache_folders", JSON.stringify(folders));
+      } catch (e) {}
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [notes, journals, trash, folders, loading, hasFetchedServer]);
 
   useEffect(() => {
     if (!showCalendar) return;
@@ -1383,10 +1716,6 @@ export default function NotesPage() {
 
   // Reset header state only when switching notes/tabs/trash so background syncs don't cancel title typing
   useEffect(() => {
-    if (pendingTitleEditRef.current && pendingTitleEditRef.current.id !== selectedId) {
-      flushPendingTitleSave();
-    }
-
     if (selectedId) {
       const item = isTrashOpen
         ? trashRef.current.find((t) => (t.entry_date || t.id) === selectedId)
@@ -1398,13 +1727,14 @@ export default function NotesPage() {
       setEditTitle("");
     }
     setIsScrolled(false);
-  }, [selectedId, notesTab, isTrashOpen, flushPendingTitleSave]);
+  }, [selectedId, notesTab, isTrashOpen]);
 
   // Keep visible title updated when remote sync updates the currently open note
   useEffect(() => {
     if (!selectedId || notesTab !== "notes" || isTrashOpen) return;
-    if (pendingTitleEditRef.current || titleSaveTimeoutRef.current) return;
     if (document.activeElement?.getAttribute("data-note-title-input") === "true") return;
+    const st = noteWriteStatesRef.current.get(selectedId);
+    if (st && (st.inFlight || st.pending || st.failed)) return;
 
     const item = notes.find((n) => n.id === selectedId);
     if (item && (item.title || "") !== editTitleRef.current) {
@@ -1423,10 +1753,6 @@ export default function NotesPage() {
   }, [setMobileNoteOpen]);
 
   const handleSelectItem = (id: string, autoFocus: boolean = false) => {
-    if (selectedIdRef.current !== id) {
-      flushPendingTitleSave();
-    }
-
     const isMobileOrTablet = typeof window !== "undefined" && window.innerWidth < 1024;
     const isReopeningSameClosingItem = isMobileOrTablet && isClosingMobile && selectedId === id;
 
@@ -1469,16 +1795,6 @@ export default function NotesPage() {
   };
 
   const createFolder = async () => {
-    if (!navigator.onLine) {
-      showConfirmDialog({
-        title: "Offline",
-        message: "You need to be online to create folders.",
-        confirmText: "Dismiss",
-        onConfirm: () => {},
-      });
-      return;
-    }
-
     showConfirmDialog({
       title: "New Folder",
       message: "Enter a name for your new folder.",
@@ -1526,24 +1842,14 @@ export default function NotesPage() {
         if (!newName || !newName.trim() || newName.trim() === folder.name) return;
         const trimmed = newName.trim();
         setFolders((prev) => prev.map((f) => (f.id === folder.id ? { ...f, name: trimmed } : f)));
-        if (navigator.onLine) {
-          await supabase.from("note_folders").update({ name: trimmed }).eq("id", folder.id);
-          broadcastSync("folders-sync", {});
-        }
+        const { error } = await supabase.from("note_folders").update({ name: trimmed }).eq("id", folder.id);
+        if (error) console.error("Error renaming folder:", error);
+        else broadcastSync("folders-sync", {});
       },
     });
   };
 
   const deleteFolder = async (folderId: string) => {
-    if (!navigator.onLine) {
-      showConfirmDialog({
-        title: "Offline",
-        message: "You need to be online to delete folders.",
-        confirmText: "Dismiss",
-        onConfirm: () => {},
-      });
-      return;
-    }
     showConfirmDialog({
       title: "Delete Folder",
       message: "Are you sure? This folder, along with all subfolders and notes inside it, will be permanently deleted.",
@@ -1560,9 +1866,22 @@ export default function NotesPage() {
         };
 
         const foldersToDelete = [folderId, ...getDescendants(folderId, folders)];
-        const notesToDelete = notes.filter((n) => n.folder_id && foldersToDelete.includes(n.folder_id)).map((n) => n.id);
+        const notesToDelete = notesRef.current
+          .filter((n) => n.folder_id && foldersToDelete.includes(n.folder_id))
+          .map((n) => n.id);
 
-        removeNotesFromOfflineQueue(notesToDelete);
+        const pendingOps: Promise<void>[] = [];
+        notesToDelete.forEach((noteId) => {
+          cancelItemBroadcast(`notes:${noteId}`);
+          const st = getNoteWriteState(noteId);
+          st.deleted = true;
+          st.pending = null;
+          st.failed = false;
+          st.failedPayload = null;
+          if (st.currentPromise) pendingOps.push(st.currentPromise);
+          if (st.lifecyclePromise) pendingOps.push(st.lifecyclePromise);
+        });
+
         setFolders((prev) => prev.filter((f) => !foldersToDelete.includes(f.id)));
         setNotes((prev) => prev.filter((n) => !notesToDelete.includes(n.id)));
 
@@ -1572,27 +1891,19 @@ export default function NotesPage() {
         }
 
         if (notesToDelete.includes(selectedId as string)) {
-          if (pendingTitleEditRef.current && notesToDelete.includes(pendingTitleEditRef.current.id)) {
-            if (titleBroadcastTimerRef.current) {
-              clearTimeout(titleBroadcastTimerRef.current);
-              titleBroadcastTimerRef.current = null;
-            }
-            if (titleSaveTimeoutRef.current) {
-              clearTimeout(titleSaveTimeoutRef.current);
-              titleSaveTimeoutRef.current = null;
-            }
-            titleFirstDirtyAtRef.current = 0;
-            pendingTitleEditRef.current = null;
-          }
           setSelectedId(null);
           setIsListVisible(true);
         }
 
+        if (pendingOps.length > 0) await Promise.all(pendingOps);
+
         if (notesToDelete.length > 0) {
-          await supabase.from("notes").delete().in("id", notesToDelete);
+          const { error } = await supabase.from("notes").delete().in("id", notesToDelete);
+          if (error) console.error("Error deleting folder notes:", error);
         }
         if (foldersToDelete.length > 0) {
-          await supabase.from("note_folders").delete().in("id", foldersToDelete);
+          const { error } = await supabase.from("note_folders").delete().in("id", foldersToDelete);
+          if (error) console.error("Error deleting folders:", error);
         }
 
         broadcastSync("folders-sync", {});
@@ -1625,27 +1936,22 @@ export default function NotesPage() {
         deleted_at: null,
       };
 
-      setNotes((prev) => {
-        const next = [optimisticNote, ...prev];
-        localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
-        return next;
-      });
-
-      enqueueOfflineNoteChange({
-        type: "notes",
-        id: newId,
-        title: "New Note",
-        content: "<p></p>",
-        folder_id: selectedFolderId || null,
-        updated_at: updatedNow,
-        isNew: true,
-      });
-
-      broadcastSync("note-upsert", { note: optimisticNote });
+      setNotes((prev) => [optimisticNote, ...prev]);
+      broadcastNoteUpsert(newId, optimisticNote, true);
 
       // Open immediately so the slide animation starts with zero network latency
       handleSelectItem(newId, true);
-      syncOfflineNotesQueue();
+
+      enqueueNoteWrite(
+        newId,
+        {
+          title: optimisticNote.title,
+          content: optimisticNote.content,
+          folder_id: optimisticNote.folder_id,
+          updated_at: updatedNow,
+        },
+        true
+      );
     } finally {
       isCreatingNoteRef.current = false;
     }
@@ -1663,100 +1969,47 @@ export default function NotesPage() {
 
     const updatedNow = new Date().toISOString();
     const newJournal = { entry_date: dateStr, content: "<p></p>", updated_at: updatedNow };
-    setJournals((prev) => {
-      const next = [...prev, newJournal].sort(
+    setJournals((prev) =>
+      [...prev, newJournal].sort(
         (a, b) => new Date(b.entry_date).getTime() - new Date(a.entry_date).getTime()
-      );
-      localStorage.setItem("chronoa_cache_journals", JSON.stringify(next));
-      return next;
-    });
-    broadcastSync("journal-upsert", { journal: newJournal });
+      )
+    );
+    broadcastJournalUpsert(dateStr, newJournal, true);
+    lastLocalWriteAtRef.current.set(`journal:${dateStr}`, Date.now());
     handleSelectItem(dateStr, true);
     setShowCalendar(false);
 
-    if (navigator.onLine) {
+    const st = getJournalWriteState(dateStr);
+    st.deleted = false;
+    const priorLifecycle = st.lifecyclePromise;
+    const op = (async () => {
+      if (priorLifecycle) await priorLifecycle;
       const uid = await resolveUserId();
       if (!uid) return;
-      await supabase
+      const { error } = await supabase
         .from("journal_entries")
         .upsert(
           { user_id: uid, entry_date: dateStr, content: "<p></p>" },
           { onConflict: "user_id,entry_date", ignoreDuplicates: true }
         );
-    }
+      if (error) console.error("Error creating journal entry:", error);
+    })();
+    st.lifecyclePromise = op.finally(() => {
+      if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+    });
   };
 
   const moveToFolder = async (id: string, folderId: string | null) => {
     if (!id || isTrashOpen || notesTab !== "notes") return;
+    if (noteWriteStatesRef.current.get(id)?.deleted) return;
+
     const cleanFolderId = folderId === "" ? null : folderId;
     const updatedNow = new Date().toISOString();
 
-    setNotes((prev) => {
-      const next = prev.map((n) => (n.id === id ? { ...n, folder_id: cleanFolderId, updated_at: updatedNow } : n));
-      localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
-      return next;
-    });
-
-    const currNote = notesRef.current.find((n) => n.id === id);
-    const queued = readOfflineQueue().find((q) => q.type === "notes" && q.id === id);
-    const resolvedTitle = queued?.title !== undefined ? queued.title : currNote?.title || "Untitled";
-
-    broadcastSync("note-upsert", {
-      note: {
-        id,
-        user_id: currNote?.user_id || userIdRef.current,
-        title: resolvedTitle,
-        folder_id: cleanFolderId,
-        updated_at: updatedNow,
-      },
-    });
-
-    enqueueOfflineNoteChange({
-      type: "notes",
-      id,
-      content: queued ? queued.content : currNote?.content || "<p></p>",
-      title: resolvedTitle,
-      folder_id: cleanFolderId,
-      updated_at: updatedNow,
-    });
-    syncOfflineNotesQueue();
+    setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, folder_id: cleanFolderId, updated_at: updatedNow } : n)));
+    broadcastNoteUpsert(id, { folder_id: cleanFolderId, updated_at: updatedNow }, true);
+    await enqueueNoteWrite(id, { folder_id: cleanFolderId, updated_at: updatedNow });
   };
-
-  const broadcastLiveContent = useCallback(
-    (html: string, id: string, explicitType?: "notes" | "journal") => {
-      if (!id || isTrashOpen) return;
-      const targetType: "notes" | "journal" = explicitType || (notesTab === "journal" ? "journal" : "notes");
-      const updatedNow = new Date().toISOString();
-
-      if (targetType === "notes") {
-        const currNote = notesRef.current.find((n) => n.id === id);
-        const titleForBroadcast =
-          pendingTitleEditRef.current?.id === id
-            ? pendingTitleEditRef.current.title.trim() || "Untitled"
-            : currNote?.title;
-
-        broadcastSync("note-upsert", {
-          note: {
-            id,
-            user_id: currNote?.user_id || userIdRef.current,
-            title: titleForBroadcast,
-            content: html,
-            folder_id: currNote?.folder_id ?? null,
-            updated_at: updatedNow,
-          },
-        });
-      } else {
-        broadcastSync("journal-upsert", {
-          journal: {
-            entry_date: id,
-            content: html,
-            updated_at: updatedNow,
-          },
-        });
-      }
-    },
-    [isTrashOpen, notesTab, broadcastSync]
-  );
 
   const saveContent = async (
     html: string,
@@ -1768,60 +2021,16 @@ export default function NotesPage() {
     const updatedNow = new Date().toISOString();
 
     if (targetType === "notes") {
-      setNotes((prev) => {
-        const next = prev.map((n) => (n.id === id ? { ...n, content: html, updated_at: updatedNow } : n));
-        localStorage.setItem("chronoa_cache_notes", JSON.stringify(next));
-        return next;
-      });
-    } else {
-      setJournals((prev) => {
-        const next = prev.map((j) => (j.entry_date === id ? { ...j, content: html, updated_at: updatedNow } : j));
-        localStorage.setItem("chronoa_cache_journals", JSON.stringify(next));
-        return next;
-      });
+      if (noteWriteStatesRef.current.get(id)?.deleted) return true;
+      setNotes((prev) => prev.map((n) => (n.id === id ? { ...n, content: html, updated_at: updatedNow } : n)));
+      broadcastNoteUpsert(id, { content: html, updated_at: updatedNow });
+      return await enqueueNoteWrite(id, { content: html, updated_at: updatedNow });
     }
 
-    const queued = readOfflineQueue().find((q) => q.type === targetType && q.id === id);
-    const currNote = targetType === "notes" ? notesRef.current.find((n) => n.id === id) : undefined;
-    const resolvedTitle = queued?.title !== undefined ? queued.title : currNote?.title;
-    const resolvedFolderId = queued?.folder_id !== undefined ? queued.folder_id : currNote?.folder_id;
-
-    if (targetType === "notes") {
-      broadcastSync("note-upsert", {
-        note: {
-          id,
-          user_id: currNote?.user_id || userIdRef.current,
-          title: resolvedTitle,
-          content: html,
-          folder_id: resolvedFolderId ?? null,
-          updated_at: updatedNow,
-        },
-      });
-    } else {
-      broadcastSync("journal-upsert", {
-        journal: {
-          entry_date: id,
-          content: html,
-          updated_at: updatedNow,
-        },
-      });
-    }
-
-    enqueueOfflineNoteChange({
-      type: targetType,
-      id,
-      content: html,
-      updated_at: updatedNow,
-      ...(targetType === "notes"
-        ? {
-            title: resolvedTitle,
-            folder_id: resolvedFolderId,
-          }
-        : {}),
-    });
-
-    const { hadFailures } = await syncOfflineNotesQueue();
-    return !hadFailures && !hasPendingOfflineNote(targetType, id);
+    if (journalWriteStatesRef.current.get(id)?.deleted) return true;
+    setJournals((prev) => prev.map((j) => (j.entry_date === id ? { ...j, content: html, updated_at: updatedNow } : j)));
+    broadcastJournalUpsert(id, { content: html, updated_at: updatedNow });
+    return await enqueueJournalWrite(id, { content: html, updated_at: updatedNow });
   };
 
   const getNextId = (idToDelete: string) => {
@@ -1842,47 +2051,69 @@ export default function NotesPage() {
     const uid = await resolveUserId();
 
     if (notesTab === "journal") {
+      cancelItemBroadcast(`journal:${id}`);
       const journal = journals.find((j) => j.entry_date === id);
-      removeFromOfflineQueue("journal", id);
       setJournals((prev) => prev.filter((j) => j.entry_date !== id));
-      setTrash((prev) => [{ ...journal, deleted_at, isJournal: true }, ...prev]);
+      if (journal) {
+        setTrash((prev) => [{ ...journal, deleted_at, isJournal: true }, ...prev]);
+      }
       broadcastSync("item-trashed", { id, isJournal: true, deleted_at });
       setSelectedId(nextId);
       if (!nextId) setIsListVisible(true);
-      if (navigator.onLine && uid) {
-        await supabase.from("journal_entries").update({ deleted_at }).eq("entry_date", id).eq("user_id", uid);
-      }
-    } else {
-      if (pendingTitleEditRef.current?.id === id) {
-        if (titleBroadcastTimerRef.current) {
-          clearTimeout(titleBroadcastTimerRef.current);
-          titleBroadcastTimerRef.current = null;
-        }
-        if (titleSaveTimeoutRef.current) {
-          clearTimeout(titleSaveTimeoutRef.current);
-          titleSaveTimeoutRef.current = null;
-        }
-        titleFirstDirtyAtRef.current = 0;
-        pendingTitleEditRef.current = null;
-      }
 
+      const st = getJournalWriteState(id);
+      st.deleted = true;
+      st.pending = null;
+      st.failed = false;
+      st.failedPayload = null;
+      const priorWrite = st.currentPromise;
+      const priorLifecycle = st.lifecyclePromise;
+      const op = (async () => {
+        if (priorWrite) await priorWrite;
+        if (priorLifecycle) await priorLifecycle;
+        if (!uid) return;
+        const { error } = await supabase
+          .from("journal_entries")
+          .update({ deleted_at })
+          .eq("entry_date", id)
+          .eq("user_id", uid);
+        if (error) console.error("Error moving journal to trash:", error);
+      })();
+      st.lifecyclePromise = op.finally(() => {
+        if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+      });
+    } else {
+      cancelItemBroadcast(`notes:${id}`);
       const note = notes.find((n) => n.id === id);
-      const hadPendingNew = readOfflineQueue().some((q) => q.type === "notes" && q.id === id && q.isNew);
       setNotes((prev) => prev.filter((n) => n.id !== id));
-      setTrash((prev) => [{ ...note, deleted_at, isJournal: false }, ...prev]);
+      if (note) {
+        setTrash((prev) => [{ ...note, deleted_at, isJournal: false }, ...prev]);
+      }
       broadcastSync("item-trashed", { id, isJournal: false, deleted_at });
       setSelectedId(nextId);
       if (!nextId) setIsListVisible(true);
-      if (navigator.onLine) {
-        if (hadPendingNew) {
-          await syncOfflineNotesQueue();
-        } else {
-          removeFromOfflineQueue("notes", id);
-        }
-        await supabase.from("notes").update({ deleted_at }).eq("id", id);
-      } else {
-        removeFromOfflineQueue("notes", id);
-      }
+
+      const st = getNoteWriteState(id);
+      st.deleted = true;
+      st.pending = null;
+      st.failed = false;
+      st.failedPayload = null;
+      const priorWrite = st.currentPromise;
+      const priorLifecycle = st.lifecyclePromise;
+      const op = (async () => {
+        if (priorWrite) await priorWrite;
+        if (priorLifecycle) await priorLifecycle;
+        if (!uid || st.needsInsert) return;
+        const { error } = await supabase
+          .from("notes")
+          .update({ deleted_at })
+          .eq("id", id)
+          .eq("user_id", uid);
+        if (error) console.error("Error moving note to trash:", error);
+      })();
+      st.lifecyclePromise = op.finally(() => {
+        if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+      });
     }
   };
 
@@ -1900,9 +2131,29 @@ export default function NotesPage() {
         )
       );
       broadcastSync("item-restored", { item: { ...item, deleted_at: null } });
-      if (navigator.onLine && uid) {
-        await supabase.from("journal_entries").update({ deleted_at: null }).eq("entry_date", id).eq("user_id", uid);
-      }
+      setSelectedId(null);
+      setIsListVisible(true);
+
+      const st = getJournalWriteState(id);
+      const priorWrite = st.currentPromise;
+      const priorLifecycle = st.lifecyclePromise;
+      st.deleted = false;
+      st.failed = false;
+      st.failedPayload = null;
+      const op = (async () => {
+        if (priorWrite) await priorWrite;
+        if (priorLifecycle) await priorLifecycle;
+        if (!uid) return;
+        const { error } = await supabase
+          .from("journal_entries")
+          .update({ deleted_at: null })
+          .eq("entry_date", id)
+          .eq("user_id", uid);
+        if (error) console.error("Error restoring journal:", error);
+      })();
+      st.lifecyclePromise = op.finally(() => {
+        if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+      });
     } else {
       setNotes((prev) =>
         [{ ...item, deleted_at: null }, ...prev].sort(
@@ -1910,12 +2161,47 @@ export default function NotesPage() {
         )
       );
       broadcastSync("item-restored", { item: { ...item, deleted_at: null } });
-      if (navigator.onLine) {
-        await supabase.from("notes").update({ deleted_at: null }).eq("id", id);
-      }
+      setSelectedId(null);
+      setIsListVisible(true);
+
+      const st = getNoteWriteState(id);
+      const priorWrite = st.currentPromise;
+      const priorLifecycle = st.lifecyclePromise;
+      st.deleted = false;
+      st.failed = false;
+      st.failedPayload = null;
+      const op = (async () => {
+        if (priorWrite) await priorWrite;
+        if (priorLifecycle) await priorLifecycle;
+        if (!uid) return;
+        if (st.needsInsert) {
+          const { error } = await supabase.from("notes").upsert(
+            {
+              id,
+              user_id: uid,
+              title: item.title || "Untitled",
+              content: item.content || "<p></p>",
+              folder_id: item.folder_id ?? null,
+              updated_at: item.updated_at || new Date().toISOString(),
+              deleted_at: null,
+            },
+            { onConflict: "id" }
+          );
+          if (error) console.error("Error restoring new note:", error);
+          else st.needsInsert = false;
+        } else {
+          const { error } = await supabase
+            .from("notes")
+            .update({ deleted_at: null })
+            .eq("id", id)
+            .eq("user_id", uid);
+          if (error) console.error("Error restoring note:", error);
+        }
+      })();
+      st.lifecyclePromise = op.finally(() => {
+        if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+      });
     }
-    setSelectedId(null);
-    setIsListVisible(true);
   };
 
   const permanentlyDelete = (item: any) => {
@@ -1930,20 +2216,54 @@ export default function NotesPage() {
         const nextId = getNextId(id);
         const uid = await resolveUserId();
 
-        removeFromOfflineQueue(item.isJournal ? "journal" : "notes", id);
         setTrash((prev) => prev.filter((t) => (t.entry_date || t.id) !== id));
         broadcastSync("item-deleted", { id, isJournal: Boolean(item.isJournal) });
-
-        if (navigator.onLine) {
-          if (item.isJournal && uid) {
-            await supabase.from("journal_entries").delete().eq("entry_date", id).eq("user_id", uid);
-          } else {
-            await supabase.from("notes").delete().eq("id", id);
-          }
-        }
-
         setSelectedId(nextId);
         if (!nextId) setIsListVisible(true);
+
+        if (item.isJournal) {
+          cancelItemBroadcast(`journal:${id}`);
+          const st = getJournalWriteState(id);
+          st.deleted = true;
+          st.pending = null;
+          st.failed = false;
+          st.failedPayload = null;
+          const priorWrite = st.currentPromise;
+          const priorLifecycle = st.lifecyclePromise;
+          const op = (async () => {
+            if (priorWrite) await priorWrite;
+            if (priorLifecycle) await priorLifecycle;
+            if (!uid) return;
+            const { error } = await supabase
+              .from("journal_entries")
+              .delete()
+              .eq("entry_date", id)
+              .eq("user_id", uid);
+            if (error) console.error("Error permanently deleting journal:", error);
+          })();
+          st.lifecyclePromise = op.finally(() => {
+            if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+          });
+        } else {
+          cancelItemBroadcast(`notes:${id}`);
+          const st = getNoteWriteState(id);
+          st.deleted = true;
+          st.pending = null;
+          st.failed = false;
+          st.failedPayload = null;
+          const priorWrite = st.currentPromise;
+          const priorLifecycle = st.lifecyclePromise;
+          const op = (async () => {
+            if (priorWrite) await priorWrite;
+            if (priorLifecycle) await priorLifecycle;
+            if (st.needsInsert) return;
+            const { error } = await supabase.from("notes").delete().eq("id", id);
+            if (error) console.error("Error permanently deleting note:", error);
+          })();
+          st.lifecyclePromise = op.finally(() => {
+            if (st.lifecyclePromise === op) st.lifecyclePromise = null;
+          });
+        }
       },
     });
   };
@@ -1959,23 +2279,62 @@ export default function NotesPage() {
         const uid = await resolveUserId();
 
         if (notesTab === "journal") {
-          trash.filter((t) => t.isJournal).forEach((t) => removeFromOfflineQueue("journal", t.entry_date));
+          const trashDates = trashRef.current.filter((t) => t.isJournal).map((t) => t.entry_date);
+          const pendingOps: Promise<void>[] = [];
+          trashDates.forEach((dateStr) => {
+            cancelItemBroadcast(`journal:${dateStr}`);
+            const st = getJournalWriteState(dateStr);
+            st.deleted = true;
+            st.pending = null;
+            st.failed = false;
+            st.failedPayload = null;
+            if (st.currentPromise) pendingOps.push(st.currentPromise);
+            if (st.lifecyclePromise) pendingOps.push(st.lifecyclePromise);
+          });
+
           setTrash((prev) => prev.filter((t) => !t.isJournal));
           broadcastSync("trash-emptied", { isJournal: true });
-          if (navigator.onLine && uid) {
-            await supabase.from("journal_entries").delete().eq("user_id", uid).not("deleted_at", "is", null);
+          setSelectedId(null);
+          setIsListVisible(true);
+
+          if (pendingOps.length > 0) await Promise.all(pendingOps);
+          if (uid) {
+            const { error } = await supabase
+              .from("journal_entries")
+              .delete()
+              .eq("user_id", uid)
+              .not("deleted_at", "is", null);
+            if (error) console.error("Error emptying journal trash:", error);
           }
         } else {
-          const trashNoteIds = trash.filter((t) => !t.isJournal).map((t) => t.id);
-          removeNotesFromOfflineQueue(trashNoteIds);
+          const trashNoteIds = trashRef.current.filter((t) => !t.isJournal).map((t) => t.id);
+          const pendingOps: Promise<void>[] = [];
+          trashNoteIds.forEach((noteId) => {
+            cancelItemBroadcast(`notes:${noteId}`);
+            const st = getNoteWriteState(noteId);
+            st.deleted = true;
+            st.pending = null;
+            st.failed = false;
+            st.failedPayload = null;
+            if (st.currentPromise) pendingOps.push(st.currentPromise);
+            if (st.lifecyclePromise) pendingOps.push(st.lifecyclePromise);
+          });
+
           setTrash((prev) => prev.filter((t) => t.isJournal));
           broadcastSync("trash-emptied", { isJournal: false });
-          if (navigator.onLine && uid) {
-            await supabase.from("notes").delete().eq("user_id", uid).not("deleted_at", "is", null);
+          setSelectedId(null);
+          setIsListVisible(true);
+
+          if (pendingOps.length > 0) await Promise.all(pendingOps);
+          if (uid) {
+            const { error } = await supabase
+              .from("notes")
+              .delete()
+              .eq("user_id", uid)
+              .not("deleted_at", "is", null);
+            if (error) console.error("Error emptying notes trash:", error);
           }
         }
-        setSelectedId(null);
-        setIsListVisible(true);
       },
     });
   };
@@ -2216,70 +2575,27 @@ export default function NotesPage() {
                 value={editTitle}
                 onChange={(e) => {
                   const nextTitle = e.target.value;
-                  const targetId = selectedId;
                   setEditTitle(nextTitle);
-                  if (targetId) {
-                    pendingTitleEditRef.current = { id: targetId, title: nextTitle };
-                  }
-
-                  const nowMs = Date.now();
-                  if (titleFirstDirtyAtRef.current === 0) {
-                    titleFirstDirtyAtRef.current = nowMs;
-                  }
-
-                  const emitTitleBroadcast = (tVal: string, tId: string | null) => {
-                    if (!tId) return;
-                    const curr = notesRef.current.find((n) => n.id === tId);
-                    broadcastSync("note-upsert", {
-                      note: {
-                        id: tId,
-                        user_id: curr?.user_id || userIdRef.current,
-                        title: tVal.trim() || "Untitled",
-                        folder_id: curr?.folder_id ?? null,
-                        updated_at: new Date().toISOString(),
-                      },
-                    });
-                  };
-
-                  const elapsedSinceBroadcast = nowMs - lastTitleBroadcastAtRef.current;
-                  if (elapsedSinceBroadcast >= 150) {
-                    if (titleBroadcastTimerRef.current) {
-                      clearTimeout(titleBroadcastTimerRef.current);
-                      titleBroadcastTimerRef.current = null;
-                    }
-                    lastTitleBroadcastAtRef.current = nowMs;
-                    emitTitleBroadcast(nextTitle, targetId);
-                  } else if (!titleBroadcastTimerRef.current) {
-                    titleBroadcastTimerRef.current = setTimeout(() => {
-                      titleBroadcastTimerRef.current = null;
-                      lastTitleBroadcastAtRef.current = Date.now();
-                      const latest = pendingTitleEditRef.current;
-                      if (latest) {
-                        emitTitleBroadcast(latest.title, latest.id);
-                      }
-                    }, 150 - elapsedSinceBroadcast);
-                  }
-
-                  if (titleSaveTimeoutRef.current) clearTimeout(titleSaveTimeoutRef.current);
-                  const runTitleCommit = () => {
-                    titleSaveTimeoutRef.current = null;
-                    titleFirstDirtyAtRef.current = 0;
-                    pendingTitleEditRef.current = null;
-                    commitNoteTitle(nextTitle, targetId);
-                  };
-
-                  if (nowMs - titleFirstDirtyAtRef.current >= 900) {
-                    runTitleCommit();
-                  } else {
-                    titleSaveTimeoutRef.current = setTimeout(runTitleCommit, 350);
-                  }
+                  commitNoteTitle(nextTitle, selectedId);
                 }}
-                onBlur={updateNoteTitle}
+                onBlur={(e) => {
+                  const targetId = selectedId;
+                  if (!targetId) return;
+                  const trimmed = e.currentTarget.value.trim() || "Untitled";
+                  if (selectedIdRef.current === targetId) {
+                    setEditTitle(trimmed);
+                  }
+                  commitNoteTitle(e.currentTarget.value, targetId);
+                }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    updateNoteTitle();
+                    if (selectedId) {
+                      const trimmed = e.currentTarget.value.trim() || "Untitled";
+                      setEditTitle(trimmed);
+                      commitNoteTitle(e.currentTarget.value, selectedId);
+                    }
                     e.currentTarget.blur();
                     window.dispatchEvent(new CustomEvent("focus-editor"));
                   }
@@ -2448,7 +2764,6 @@ export default function NotesPage() {
                   <>
                     <button
                       onClick={() => {
-                        flushPendingTitleSave();
                         clearTransitionTimers();
                         setIsClosingMobile(false);
                         setIsTrashOpen(true);
@@ -2478,7 +2793,6 @@ export default function NotesPage() {
                   <>
                     <button
                       onClick={() => {
-                        flushPendingTitleSave();
                         clearTransitionTimers();
                         setIsClosingMobile(false);
                         setIsTrashOpen(true);
@@ -2866,9 +3180,6 @@ export default function NotesPage() {
                     syncItemId={selectedItem.entry_date || selectedItem.id}
                     initialContent={selectedItem.content || "<p></p>"}
                     isEditable={!isTrashOpen}
-                    onLiveChange={(html, targetType) =>
-                      broadcastLiveContent(html, selectedItem.entry_date || selectedItem.id, targetType || activeItemType)
-                    }
                     onSave={(html, targetType) =>
                       saveContent(html, selectedItem.entry_date || selectedItem.id, targetType || activeItemType)
                     }

@@ -76,7 +76,7 @@ The background shifts in color throughout the day. Your timers follow you across
     </td>
     <td valign="top" width="50%">
       <h3>Journaling</h3>
-      A distraction-free rich text editor built on Tiptap with auto-save, daily prompts, and offline-first queueing. Write without internet and entries silently sync when you reconnect.
+      A distraction-free rich text editor built on Tiptap with instant auto-save, daily prompts, and real-time sync across all your devices.
     </td>
   </tr>
   <tr>
