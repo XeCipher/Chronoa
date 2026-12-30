@@ -1,7 +1,7 @@
 // frontend/components/home/clocks/ClassicAndEditorialClocks.tsx
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { ClockTimeParts } from "@/lib/clockStyles";
 
 export interface ClockFaceProps {
@@ -213,18 +213,15 @@ const computeOrbitPoint = (
   };
 };
 
-export function OrbitCelestialClock({ time, parts, showSeconds, use24Hour }: ClockFaceProps) {
+export function OrbitCelestialClock({ parts, showSeconds, use24Hour }: ClockFaceProps) {
   const satRef = useRef<SVGCircleElement>(null);
 
   // Midnight at bottom -> 6AM left -> 12PM top zenith -> 6PM right
   const solarTheta = parts.solarFraction * Math.PI * 2 + Math.PI / 2;
   const bodyPos = computeOrbitPoint(190, 105, 166, 80, -6, solarTheta);
 
-  const initialSecTheta =
-    ((time.getSeconds() + time.getMilliseconds() / 1000) / 60) * Math.PI * 2 - Math.PI / 2;
-  const initialSat = computeOrbitPoint(190, 105, 134, 62, 5, initialSecTheta);
-
-  useEffect(() => {
+  // Own cx/cy exclusively in the RAF loop so React re-renders never pull the satellite backwards
+  useLayoutEffect(() => {
     if (!showSeconds) return;
     let rafId = 0;
 
@@ -240,7 +237,7 @@ export function OrbitCelestialClock({ time, parts, showSeconds, use24Hour }: Clo
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
+    tick();
     return () => cancelAnimationFrame(rafId);
   }, [showSeconds]);
 
@@ -305,15 +302,7 @@ export function OrbitCelestialClock({ time, parts, showSeconds, use24Hour }: Clo
           </g>
 
           {/* Sweeping Seconds Satellite */}
-          {showSeconds && (
-            <circle
-              ref={satRef}
-              cx={initialSat.x.toFixed(2)}
-              cy={initialSat.y.toFixed(2)}
-              r="3.2"
-              fill="var(--clk-accent)"
-            />
-          )}
+          {showSeconds && <circle ref={satRef} r="3.2" fill="var(--clk-accent)" />}
         </svg>
 
         {/* Center Luminance Readout */}

@@ -1,9 +1,23 @@
 // frontend/app/(dashboard)/analytics/page.tsx
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase } from "@/lib/supabase";
-import { Sparkles, CheckCircle2, Timer, Flame, PenTool, Info, X, BarChart2, Target, Search, ChevronDown, ChevronRight, Check } from "lucide-react";
+import {
+  Sparkles,
+  CheckCircle2,
+  Timer,
+  Flame,
+  PenTool,
+  Info,
+  X,
+  BarChart2,
+  Target,
+  Search,
+  ChevronDown,
+  ChevronRight,
+  Check,
+} from "lucide-react";
 import StatCard from "@/components/analytics/StatCard";
 import ProductivityChart from "@/components/analytics/ProductivityChart";
 import FocusDistribution from "@/components/analytics/FocusDistribution";
@@ -28,28 +42,52 @@ export interface AnalyticsData {
   journalBestStreak: number;
   dailyMap: Record<string, DailyRecord>;
   rawSessions: any[];
-  levelInfo: { level: number; rank: string; progress: number; xp: number; nextRankXp: number; isMaxRank: boolean };
+  levelInfo: {
+    level: number;
+    rank: string;
+    progress: number;
+    xp: number;
+    nextRankXp: number;
+    isMaxRank: boolean;
+  };
 }
 
+// Keep minLevel aligned with each rank's minXp so stored celebration levels match the UI thresholds
 export const RANKS = [
   { name: "Novice", minLevel: 1, minXp: 0 },
   { name: "Apprentice", minLevel: 4, minXp: 450 },
   { name: "Scholar", minLevel: 7, minXp: 1800 },
   { name: "Adept", minLevel: 10, minXp: 4050 },
-  { name: "Blossom", minLevel: 15, minXp: 11111 },
-  { name: "Grandmaster", minLevel: 20, minXp: 20000 },
-  { name: "Legend", minLevel: 30, minXp: 45000 },
-  { name: "Chronoa Ascendant", minLevel: 50, minXp: 125000 },
+  { name: "Blossom", minLevel: 16, minXp: 11111 },
+  { name: "Grandmaster", minLevel: 21, minXp: 20000 },
+  { name: "Legend", minLevel: 31, minXp: 45000 },
+  { name: "Chronoa Ascendant", minLevel: 51, minXp: 125000 },
 ];
 
+const getRankForXp = (xp: number) =>
+  [...RANKS].reverse().find((r) => xp >= r.minXp) || RANKS[0];
+
+const getRankForLevel = (lvl: number) =>
+  [...RANKS].reverse().find((r) => lvl >= r.minLevel)?.name || "Novice";
+
+const getLevelForXp = (xp: number) => {
+  const rawLevel = Math.floor(Math.sqrt(xp / 50)) + 1;
+  const rankObj = getRankForXp(xp);
+  const rankIndex = RANKS.findIndex((r) => r.name === rankObj.name);
+  const nextRankObj = RANKS[rankIndex + 1];
+
+  const clampedLow = Math.max(rawLevel, rankObj.minLevel);
+  return nextRankObj ? Math.min(clampedLow, nextRankObj.minLevel - 1) : clampedLow;
+};
+
 const RANK_MESSAGES: Record<string, string> = {
-  "Novice": "Your journey begins.",
-  "Apprentice": "You are mastering the basics.",
-  "Scholar": "Wisdom guides your workflow.",
-  "Adept": "Balance and consistency achieved.",
-  "Blossom": "Your productivity is in full bloom.",
-  "Grandmaster": "A true master of time and focus.",
-  "Legend": "Your dedication is legendary.",
+  Novice: "Your journey begins.",
+  Apprentice: "You are mastering the basics.",
+  Scholar: "Wisdom guides your workflow.",
+  Adept: "Balance and consistency achieved.",
+  Blossom: "Your productivity is in full bloom.",
+  Grandmaster: "A true master of time and focus.",
+  Legend: "Your dedication is legendary.",
   "Chronoa Ascendant": "You have transcended time itself.",
 };
 
@@ -69,7 +107,9 @@ const TaskTreeNode = ({
   const hasMatchInChildren = (n: any, query: string): boolean => {
     if (!query || !n.children) return false;
     const q = query.toLowerCase();
-    return n.children.some((c: any) => c.title.toLowerCase().includes(q) || hasMatchInChildren(c, query));
+    return n.children.some(
+      (c: any) => c.title.toLowerCase().includes(q) || hasMatchInChildren(c, query)
+    );
   };
 
   const isMatchInDescendants = searchQuery && hasMatchInChildren(node, searchQuery);
@@ -96,7 +136,10 @@ const TaskTreeNode = ({
       const parts = node.title.split(new RegExp(`(${escapeRegExp(searchQuery)})`, "gi"));
       return parts.map((part: string, i: number) =>
         part.toLowerCase() === searchQuery.toLowerCase() ? (
-          <span key={i} className="bg-[#c2956e]/40 dark:bg-[#b0855f]/50 text-[#3d3b33] dark:text-white rounded-[4px] px-[2px] font-semibold">
+          <span
+            key={i}
+            className="bg-[#c2956e]/40 dark:bg-[#b0855f]/50 text-[#3d3b33] dark:text-white rounded-[4px] px-[2px] font-semibold"
+          >
             {part}
           </span>
         ) : (
@@ -136,11 +179,19 @@ const TaskTreeNode = ({
             }}
             className="shrink-0 -ml-1 text-[#b0ad9a] hover:text-[#c2956e] dark:hover:text-[#d1a784] transition-colors p-1"
           >
-            {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} className="opacity-40 group-hover:opacity-100" />}
+            {isExpanded ? (
+              <ChevronDown size={14} />
+            ) : (
+              <ChevronRight size={14} className="opacity-40 group-hover:opacity-100" />
+            )}
           </button>
         )}
 
-        <span className={`text-[14px] font-medium truncate ${parentSelected ? "opacity-60" : ""} text-[#3d3b33] dark:text-[#f0f0f0]`}>
+        <span
+          className={`text-[14px] font-medium truncate ${
+            parentSelected ? "opacity-60" : ""
+          } text-[#3d3b33] dark:text-[#f0f0f0]`}
+        >
           {renderTitle()}
         </span>
       </div>
@@ -177,6 +228,8 @@ export default function AnalyticsPage() {
   // Celebration State
   const [showRankUp, setShowRankUp] = useState(false);
   const [newRankName, setNewRankName] = useState("");
+  const lastCheckedLevelRef = useRef<number | null>(null);
+  const checkingCelebrationRef = useRef(false);
 
   const [isTrackerModalOpen, setIsTrackerModalOpen] = useState(false);
   const [selectedTrackedIds, setSelectedTrackedIds] = useState<Set<string>>(new Set());
@@ -229,12 +282,20 @@ export default function AnalyticsPage() {
           .select("id, title, parent_id, task_type, is_completed, completed_at, deleted_at")
           .eq("user_id", user.id)
           .is("deleted_at", null),
-        supabase.from("time_sessions").select("duration_seconds, created_at, title").eq("user_id", user.id),
-        supabase.from("journal_entries").select("entry_date").eq("user_id", user.id).is("deleted_at", null),
+        supabase
+          .from("time_sessions")
+          .select("duration_seconds, created_at, title")
+          .eq("user_id", user.id),
+        supabase
+          .from("journal_entries")
+          .select("entry_date")
+          .eq("user_id", user.id)
+          .is("deleted_at", null),
         routineHistoryQuery,
       ]);
 
-      let finalRhData: { id: any; task_id?: any; task_title: any; completed_at: any }[] | null = rhRes.data;
+      let finalRhData: { id: any; task_id?: any; task_title: any; completed_at: any }[] | null =
+        rhRes.data;
       if (rhRes.error) {
         const fallbackRh = await supabase
           .from("routine_history")
@@ -342,7 +403,9 @@ export default function AnalyticsPage() {
         trackedIds.add(id);
         const t = rawTasks.find((x) => x.id === id && !x.id.startsWith("rh_"));
         if (t && t.title) trackedTitles.add(t.title.trim());
-        rawTasks.filter((x) => x.parent_id === id && !x.id.startsWith("rh_")).forEach((child) => collect(child.id));
+        rawTasks
+          .filter((x) => x.parent_id === id && !x.id.startsWith("rh_"))
+          .forEach((child) => collect(child.id));
       };
       selectedTrackedIds.forEach((id) => collect(id));
 
@@ -386,10 +449,8 @@ export default function AnalyticsPage() {
     const totalJournals = rawJournals.length;
 
     const xp = globalCompletedTasks * 3 + globalFocusMinutes * 1 + totalJournals * 10;
-    const level = Math.floor(Math.sqrt(xp / 50)) + 1;
-
-    // Adjusted Rank Progress Logic
-    const currentRankObj = [...RANKS].reverse().find((r) => level >= r.minLevel) || RANKS[0];
+    const currentRankObj = getRankForXp(xp);
+    const level = getLevelForXp(xp);
     const currentRankIndex = RANKS.findIndex((r) => r.name === currentRankObj.name);
     const nextRankObj = RANKS[currentRankIndex + 1];
 
@@ -404,17 +465,24 @@ export default function AnalyticsPage() {
     }
 
     const getLocalYMD = (d: Date) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+        d.getDate()
+      ).padStart(2, "0")}`;
     const dailyMap: Record<string, DailyRecord> = {};
     const ensureDay = (ymd: string) => {
-      if (!dailyMap[ymd]) dailyMap[ymd] = { date: ymd, tasks: [], sessions: [], taskCount: 0, focusMinutes: 0 };
+      if (!dailyMap[ymd])
+        dailyMap[ymd] = { date: ymd, tasks: [], sessions: [], taskCount: 0, focusMinutes: 0 };
     };
 
     copyOfCompletedTasks.forEach((t) => {
       if (!t.completed_at) return;
       const ymd = getLocalYMD(new Date(t.completed_at));
       ensureDay(ymd);
-      dailyMap[ymd].tasks.push({ title: t.title, completed_at: t.completed_at, task_type: t.task_type });
+      dailyMap[ymd].tasks.push({
+        title: t.title,
+        completed_at: t.completed_at,
+        task_type: t.task_type,
+      });
       dailyMap[ymd].taskCount++;
     });
 
@@ -446,13 +514,16 @@ export default function AnalyticsPage() {
         checkDate.setDate(checkDate.getDate() - 1);
       }
 
-      const sorted = Array.from(daySet).sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
+      const sorted = Array.from(daySet).sort(
+        (a, b) => new Date(a).getTime() - new Date(b).getTime()
+      );
       if (sorted.length > 0) {
         let maxS = 1,
           curS = 1;
         for (let i = 1; i < sorted.length; i++) {
           const diffDays = Math.round(
-            (new Date(sorted[i]).getTime() - new Date(sorted[i - 1]).getTime()) / (1000 * 60 * 60 * 24)
+            (new Date(sorted[i]).getTime() - new Date(sorted[i - 1]).getTime()) /
+              (1000 * 60 * 60 * 24)
           );
           if (diffDays === 1) {
             curS++;
@@ -471,7 +542,10 @@ export default function AnalyticsPage() {
 
     const activityStreak = calculateStreak(activeDays);
     const journalStreak = calculateStreak(journalDays);
-    const filteredFocusMinutes = mappedSessions.reduce((acc, s) => acc + Math.floor(s.duration_seconds / 60), 0);
+    const filteredFocusMinutes = mappedSessions.reduce(
+      (acc, s) => acc + Math.floor(s.duration_seconds / 60),
+      0
+    );
 
     return {
       totalFilteredTasks: copyOfCompletedTasks.length,
@@ -482,54 +556,71 @@ export default function AnalyticsPage() {
       journalBestStreak: journalStreak.best,
       dailyMap,
       rawSessions: mappedSessions,
-      levelInfo: { level, rank: currentRankObj.name, progress: rankProgress, xp, nextRankXp, isMaxRank: !nextRankObj },
+      levelInfo: {
+        level,
+        rank: currentRankObj.name,
+        progress: rankProgress,
+        xp,
+        nextRankXp,
+        isMaxRank: !nextRankObj,
+      },
     };
   }, [rawTasks, rawSessions, rawJournals, loading, filterType, selectedTrackedIds]);
 
+  const currentLevel = data?.levelInfo.level;
+  const currentRank = data?.levelInfo.rank;
+
   // Handle Rank Up Celebration (Syncing with DB)
   useEffect(() => {
-    if (!data || loading) return;
+    if (currentLevel === undefined || !currentRank || loading) return;
+    if (lastCheckedLevelRef.current === currentLevel || checkingCelebrationRef.current) return;
 
     const checkCelebration = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user) return;
+      checkingCelebrationRef.current = true;
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (!user) return;
 
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("last_celebrated_level")
-        .eq("id", user.id)
-        .single();
-      const lastCelebratedLevel = profile?.last_celebrated_level || 0;
-      const currentLevel = data.levelInfo.level;
-      const currentRank = data.levelInfo.rank;
+        const { data: profile, error: profileErr } = await supabase
+          .from("profiles")
+          .select("last_celebrated_level")
+          .eq("id", user.id)
+          .single();
 
-      const getRankForLevel = (lvl: number) => {
-        const rankObj = [...RANKS].reverse().find((r) => lvl >= r.minLevel);
-        return rankObj ? rankObj.name : "Novice";
-      };
+        if (profileErr) return;
 
-      const lastCelebratedRank = getRankForLevel(lastCelebratedLevel);
+        const lastCelebratedLevel = profile?.last_celebrated_level || 0;
+        const lastCelebratedRank = getRankForLevel(lastCelebratedLevel);
 
-      // Only trigger celebration if leveling up AND the actual Rank has changed
-      if (currentLevel > lastCelebratedLevel) {
-        if (currentLevel > 1 && currentRank !== lastCelebratedRank) {
-          setNewRankName(currentRank);
-          setShowRankUp(true);
+        if (currentLevel > lastCelebratedLevel) {
+          if (currentLevel > 1 && currentRank !== lastCelebratedRank) {
+            setNewRankName(currentRank);
+            setShowRankUp(true);
+          }
+          await supabase
+            .from("profiles")
+            .update({ last_celebrated_level: currentLevel })
+            .eq("id", user.id);
         }
-        await supabase.from("profiles").update({ last_celebrated_level: currentLevel }).eq("id", user.id);
+
+        lastCheckedLevelRef.current = currentLevel;
+      } finally {
+        checkingCelebrationRef.current = false;
       }
     };
 
     checkCelebration();
-  }, [data?.levelInfo.level, data?.levelInfo.rank, loading, data]);
+  }, [currentLevel, currentRank, loading]);
 
   if (loading && rawTasks.length === 0) {
     return (
       <div className="min-h-full flex flex-col items-center justify-center gap-4 animate-pulse pt-32">
         <Sparkles className="text-[#c2956e] w-8 h-8" />
-        <span className="text-xs font-bold uppercase tracking-widest text-[#888]">Analyzing Data...</span>
+        <span className="text-xs font-bold uppercase tracking-widest text-[#888]">
+          Analyzing Data...
+        </span>
       </div>
     );
   }
@@ -544,10 +635,14 @@ export default function AnalyticsPage() {
           </div>
           <div className="relative z-10 flex flex-col items-center text-center animate-fade-up">
             <RankBadge rank={newRankName} className="w-48 h-48 md:w-64 md:h-64 mb-8 drop-shadow-2xl" />
-            <h2 className="text-4xl md:text-5xl font-serif text-[#3d3b33] dark:text-[#f0f0f0] mb-3 tracking-tight">Rank Up!</h2>
-            <p className="text-xl md:text-2xl font-medium text-[#c2956e] dark:text-[#d1a784] mb-2">{newRankName}</p>
+            <h2 className="text-4xl md:text-5xl font-serif text-[#3d3b33] dark:text-[#f0f0f0] mb-3 tracking-tight">
+              Rank Up!
+            </h2>
+            <p className="text-xl md:text-2xl font-medium text-[#c2956e] dark:text-[#d1a784] mb-2">
+              {newRankName}
+            </p>
             <p className="text-sm md:text-base text-[#888] dark:text-[#a0a0a0] max-w-md mx-auto mb-10 italic">
-              "{RANK_MESSAGES[newRankName] || "You are ascending."}"
+              &quot;{RANK_MESSAGES[newRankName] || "You are ascending."}&quot;
             </p>
             <button
               onClick={() => setShowRankUp(false)}
@@ -565,10 +660,16 @@ export default function AnalyticsPage() {
           <div className="flex items-center justify-between w-full md:w-auto relative">
             <div
               className="flex items-center gap-2.5 text-[#3d3b33] dark:text-[#f0f0f0] cursor-pointer hover:opacity-80 transition-opacity"
-              onClick={() => document.getElementById("analytics-scroll-container")?.scrollTo({ top: 0, behavior: "smooth" })}
+              onClick={() =>
+                document
+                  .getElementById("analytics-scroll-container")
+                  ?.scrollTo({ top: 0, behavior: "smooth" })
+              }
             >
               <BarChart2 size={24} className="text-[#c2956e]" />
-              <h1 className="text-2xl md:text-4xl font-serif font-medium tracking-tight">Analytics</h1>
+              <h1 className="text-2xl md:text-4xl font-serif font-medium tracking-tight">
+                Analytics
+              </h1>
             </div>
           </div>
 
@@ -577,7 +678,9 @@ export default function AnalyticsPage() {
               <button
                 onClick={() => setIsTrackerModalOpen(true)}
                 data-tooltip-id="global-tooltip"
-                data-tooltip-content={`Track Specific ${filterType === "routine" ? "Routines" : "Tasks"}`}
+                data-tooltip-content={`Track Specific ${
+                  filterType === "routine" ? "Routines" : "Tasks"
+                }`}
                 className={`order-2 md:order-1 relative flex items-center justify-center w-[40px] h-[40px] md:w-[42px] md:h-[42px] rounded-xl transition-colors shadow-sm border shrink-0 ${
                   selectedTrackedIds.size > 0
                     ? "bg-[#c2956e] text-white border-[#c2956e]"
@@ -622,7 +725,9 @@ export default function AnalyticsPage() {
             <RankBadge rank={data?.levelInfo.rank || "Novice"} className="w-20 h-20" />
             <div>
               <div className="flex items-center gap-2 mb-1">
-                <p className="text-[10px] text-[#c2956e] dark:text-[#b0855f] font-bold uppercase tracking-widest">Chronoa Rank</p>
+                <p className="text-[10px] text-[#c2956e] dark:text-[#b0855f] font-bold uppercase tracking-widest">
+                  Chronoa Rank
+                </p>
                 <button onClick={() => setIsRankModalOpen(true)} className="outline-none p-1 -m-1">
                   <Info size={14} className="text-[#888] hover:text-[#c2956e] transition-colors" />
                 </button>
@@ -635,15 +740,20 @@ export default function AnalyticsPage() {
 
           <div className="flex-1 w-full mt-2 md:mt-0">
             <div className="flex justify-between items-end mb-2">
-              <span className="text-xs font-medium text-[#888] dark:text-[#aaa]">Rank Progress</span>
+              <span className="text-xs font-medium text-[#888] dark:text-[#aaa]">
+                Rank Progress
+              </span>
               <span className="text-[10px] font-bold tracking-widest text-[#3d3b33] dark:text-[#e0e0e0] uppercase">
-                {data?.levelInfo.xp} {data?.levelInfo.isMaxRank ? "XP" : `/ ${data?.levelInfo.nextRankXp} XP`}
+                {(data?.levelInfo.xp ?? 0).toLocaleString()}{" "}
+                {data?.levelInfo.isMaxRank
+                  ? "XP"
+                  : `/ ${(data?.levelInfo.nextRankXp ?? 0).toLocaleString()} XP`}
               </span>
             </div>
             <div className="w-full h-3 bg-[#f0ede8] dark:bg-[#2a2a2a] rounded-full overflow-hidden border border-black/5 dark:border-white/5">
               <div
                 className="h-full bg-gradient-to-r from-[#c2956e] to-[#a882c2] transition-all duration-1000 ease-out"
-                style={{ width: `${data?.levelInfo.progress}%` }}
+                style={{ width: `${data?.levelInfo.progress ?? 0}%` }}
               />
             </div>
           </div>
@@ -666,7 +776,9 @@ export default function AnalyticsPage() {
           />
           <StatCard
             title="Focus Time"
-            value={`${Math.floor((data?.totalFocusMinutes || 0) / 60)}h ${(data?.totalFocusMinutes || 0) % 60}m`}
+            value={`${Math.floor((data?.totalFocusMinutes || 0) / 60)}h ${
+              (data?.totalFocusMinutes || 0) % 60
+            }m`}
             icon={Timer}
             color="amber"
           />
@@ -703,7 +815,10 @@ export default function AnalyticsPage() {
 
       {isTrackerModalOpen && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center px-4">
-          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setIsTrackerModalOpen(false)} />
+          <div
+            className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+            onClick={() => setIsTrackerModalOpen(false)}
+          />
           <div className="bg-[#f7f5f0] dark:bg-[#161616] border border-[#e0ddd5] dark:border-[#333] w-full max-w-2xl rounded-[2.5rem] shadow-2xl relative z-10 flex flex-col overflow-hidden max-h-[85vh] animate-fade-up">
             <header className="px-8 py-6 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1a1a1a]">
               <div>
@@ -724,7 +839,10 @@ export default function AnalyticsPage() {
 
             <div className="p-6 border-b border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0] dark:bg-[#161616] shrink-0">
               <div className="relative">
-                <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-[#b0ad9a]" size={16} />
+                <Search
+                  className="absolute left-4 top-1/2 -translate-y-1/2 text-[#b0ad9a]"
+                  size={16}
+                />
                 <input
                   type="text"
                   placeholder="Search..."
@@ -750,7 +868,9 @@ export default function AnalyticsPage() {
                   />
                 ))
               ) : (
-                <p className="text-center text-[#b0ad9a] dark:text-[#7a7a7a] text-sm italic">No {filterType}s found.</p>
+                <p className="text-center text-[#b0ad9a] dark:text-[#7a7a7a] text-sm italic">
+                  No {filterType}s found.
+                </p>
               )}
             </div>
 
@@ -774,11 +894,16 @@ export default function AnalyticsPage() {
 
       {isRankModalOpen && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center px-4">
-          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setIsRankModalOpen(false)} />
+          <div
+            className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+            onClick={() => setIsRankModalOpen(false)}
+          />
           <div className="bg-[#f7f5f0] dark:bg-[#161616] border border-[#e0ddd5] dark:border-[#333] w-full max-w-3xl rounded-[2.5rem] shadow-2xl relative z-10 flex flex-col overflow-hidden max-h-[85vh]">
             <header className="px-8 py-6 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1a1a1a]">
               <div>
-                <h3 className="text-3xl font-serif text-[#3d3b33] dark:text-white">Chronoa Ranks</h3>
+                <h3 className="text-3xl font-serif text-[#3d3b33] dark:text-white">
+                  Chronoa Ranks
+                </h3>
                 <p className="text-[10px] text-[#b0ad9a] dark:text-[#7a7a7a] font-bold uppercase tracking-widest mt-1">
                   Evolve through consistency
                 </p>
@@ -795,24 +920,34 @@ export default function AnalyticsPage() {
               <div className="flex gap-4 p-4 bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#2a2a2a] rounded-2xl">
                 <Info className="text-[#c2956e] shrink-0 mt-0.5" size={20} />
                 <div className="text-sm text-[#3d3b33] dark:text-[#e0e0e0] leading-relaxed">
-                  <span className="font-bold">How XP Works:</span> You earn XP automatically as you use Chronoa.
+                  <span className="font-bold">How XP Works:</span> You earn XP automatically as you
+                  use Chronoa.
                   <ul className="mt-4 flex flex-col sm:flex-row sm:items-center gap-y-3 gap-x-10">
                     <li className="flex items-center gap-2.5">
                       <div className="w-2 h-2 rounded-full bg-[#7ca982] shrink-0 shadow-[0_0_8px_rgba(124,169,130,0.3)]" />
                       <span className="text-[11px] font-bold uppercase tracking-widest text-[#3d3b33] dark:text-white whitespace-nowrap">
-                        3 XP <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">/ Task</span>
+                        3 XP{" "}
+                        <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">
+                          / Task
+                        </span>
                       </span>
                     </li>
                     <li className="flex items-center gap-2.5">
                       <div className="w-2 h-2 rounded-full bg-[#c2956e] shrink-0 shadow-[0_0_8px_rgba(194,149,110,0.3)]" />
                       <span className="text-[11px] font-bold uppercase tracking-widest text-[#3d3b33] dark:text-white whitespace-nowrap">
-                        1 XP <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">/ Focus Min</span>
+                        1 XP{" "}
+                        <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">
+                          / Focus Min
+                        </span>
                       </span>
                     </li>
                     <li className="flex items-center gap-2.5">
                       <div className="w-2 h-2 rounded-full bg-[#6e90c2] shrink-0 shadow-[0_0_8px_rgba(110,144,194,0.3)]" />
                       <span className="text-[11px] font-bold uppercase tracking-widest text-[#3d3b33] dark:text-white whitespace-nowrap">
-                        10 XP <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">/ Journal</span>
+                        10 XP{" "}
+                        <span className="text-[#888] dark:text-[#7a7a7a] font-medium ml-0.5">
+                          / Journal
+                        </span>
                       </span>
                     </li>
                   </ul>
@@ -826,7 +961,9 @@ export default function AnalyticsPage() {
                     className="flex flex-col items-center p-4 bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#2a2a2a] rounded-[1.5rem] shadow-sm text-center"
                   >
                     <RankBadge rank={r.name} className="w-16 h-16 mb-4" />
-                    <h4 className="font-bold text-[#3d3b33] dark:text-[#f0f0f0] text-sm mb-1">{r.name}</h4>
+                    <h4 className="font-bold text-[#3d3b33] dark:text-[#f0f0f0] text-sm mb-1">
+                      {r.name}
+                    </h4>
                     <span className="text-[10px] text-[#b0ad9a] dark:text-[#7a7a7a] uppercase tracking-widest font-semibold">
                       {r.minXp.toLocaleString()} XP
                     </span>

@@ -78,7 +78,9 @@ const getDescendantCount = (n: Task): number => {
 const hasSearchMatchInDescendants = (n: Task, query: string): boolean => {
   if (!query || !n.children) return false;
   const q = query.toLowerCase();
-  return n.children.some((c) => c.title.toLowerCase().includes(q) || hasSearchMatchInDescendants(c, query));
+  return n.children.some(
+    (c) => c.title.toLowerCase().includes(q) || hasSearchMatchInDescendants(c, query)
+  );
 };
 
 const getCaretOffset = (root: HTMLElement): number | null => {
@@ -231,7 +233,8 @@ export default function RecursiveCheckbox({
     incrementCollapseHintCount,
     dismissCollapseHint,
   } = useUiStore();
-  const { addInstance, setTitle: setTimerTitle, setActiveTab, setForceShowWidgets } = useTimerStore();
+  const { addInstance, setTitle: setTimerTitle, setActiveTab, setForceShowWidgets } =
+    useTimerStore();
 
   const [localTitle, setLocalTitle] = useState(task.title);
   const [renderKey, setRenderKey] = useState(0);
@@ -241,8 +244,6 @@ export default function RecursiveCheckbox({
   const [menuRect, setMenuRect] = useState<DOMRect | null>(null);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
-  const [optimisticCollapsed, setOptimisticCollapsed] = useState<boolean | null>(null);
-
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(() => {
     return getDescendantCount(task) > 5;
   });
@@ -250,7 +251,9 @@ export default function RecursiveCheckbox({
   useEffect(() => {
     setMounted(true);
     setIsTouchDevice(
-      window.matchMedia("(hover: none)").matches || "ontouchstart" in window || navigator.maxTouchPoints > 0
+      window.matchMedia("(hover: none)").matches ||
+        "ontouchstart" in window ||
+        navigator.maxTouchPoints > 0
     );
 
     if (viewMode !== "focus") {
@@ -277,10 +280,6 @@ export default function RecursiveCheckbox({
   }, [task.id, viewMode]);
 
   useEffect(() => {
-    setOptimisticCollapsed(null);
-  }, [task.is_collapsed]);
-
-  useEffect(() => {
     if (
       document.activeElement !== textRef.current &&
       !isActiveEditorRef.current &&
@@ -301,7 +300,10 @@ export default function RecursiveCheckbox({
 
     const handleWindowBlur = () => {
       if (!isActiveEditorRef.current) return;
-      if (document.activeElement === textRef.current || Date.now() - lastBlurTimeRef.current < 120) {
+      if (
+        document.activeElement === textRef.current ||
+        Date.now() - lastBlurTimeRef.current < 120
+      ) {
         blurredByWindowSwitchRef.current = true;
         if (blurCollapseTimeoutRef.current) {
           clearTimeout(blurCollapseTimeoutRef.current);
@@ -319,7 +321,8 @@ export default function RecursiveCheckbox({
     };
 
     const handleWindowFocus = () => {
-      if (!isActiveEditorRef.current || !blurredByWindowSwitchRef.current || !textRef.current) return;
+      if (!isActiveEditorRef.current || !blurredByWindowSwitchRef.current || !textRef.current)
+        return;
       if (lastCaretOffsetRef.current === null) return;
 
       const targetOffset = lastCaretOffsetRef.current;
@@ -356,16 +359,18 @@ export default function RecursiveCheckbox({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pointerdown", handlePointerDownCapture, true);
       if (blurCollapseTimeoutRef.current) clearTimeout(blurCollapseTimeoutRef.current);
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
   }, []);
 
-  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
-    id: task.id,
-    data: {
-      parentId: task.parent_id ?? null,
-    },
-    disabled: viewMode !== "focus" || isSandbox || !isEditMode,
-  });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
+    useSortable({
+      id: task.id,
+      data: {
+        parentId: task.parent_id ?? null,
+      },
+      disabled: viewMode !== "focus" || isSandbox || !isEditMode,
+    });
 
   // Hide the in-flow item cleanly when DragOverlay takes over so expanded subtrees never ghost behind displaced siblings
   const sortableStyle = isSandbox
@@ -382,7 +387,9 @@ export default function RecursiveCheckbox({
   const disableMenu = isSandbox
     ? task.is_completed
     : viewMode === "focus" && task.is_completed && (isNormal || (isRoutine && !isEditMode));
-  const isLastRoot = !task.parent_id && allTasks.filter((t) => t.task_type === task.task_type && !t.parent_id).length <= 1;
+  const isLastRoot =
+    !task.parent_id &&
+    allTasks.filter((t) => t.task_type === task.task_type && !t.parent_id).length <= 1;
   const hideDelete = isSandbox && isLastRoot;
 
   useEffect(() => {
@@ -394,7 +401,8 @@ export default function RecursiveCheckbox({
         setIsOverflowing(el.scrollHeight > el.clientHeight);
       } else {
         const computedLineHeight = window.getComputedStyle(el).lineHeight;
-        const lineHeight = computedLineHeight === "normal" ? 22 : parseFloat(computedLineHeight) || 22;
+        const lineHeight =
+          computedLineHeight === "normal" ? 22 : parseFloat(computedLineHeight) || 22;
         const maxHeight = lineHeight * 10;
         setIsOverflowing(el.scrollHeight > maxHeight + 5);
       }
@@ -447,24 +455,26 @@ export default function RecursiveCheckbox({
   }, [activeTaskIdWithMenu, task.id, setActiveTaskIdWithMenu]);
 
   useEffect(() => {
-    if (newTaskId === task.id) {
-      setTimeout(() => {
-        const el = textRef.current;
-        if (el) {
-          el.focus();
-          if (typeof window.getSelection !== "undefined" && typeof document.createRange !== "undefined") {
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            const sel = window.getSelection();
-            if (sel) {
-              sel.removeAllRanges();
-              sel.addRange(range);
-            }
+    if (newTaskId !== task.id) return;
+
+    const rafId = requestAnimationFrame(() => {
+      const el = textRef.current;
+      if (el) {
+        el.focus();
+        if (typeof window.getSelection !== "undefined" && typeof document.createRange !== "undefined") {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
           }
         }
-        setNewTaskId(null);
-      }, 100);
-    }
+      }
+      setNewTaskId(null);
+    });
+
+    return () => cancelAnimationFrame(rafId);
   }, [newTaskId, task.id, setNewTaskId]);
 
   const saveCurrentText = () => {
@@ -568,7 +578,11 @@ export default function RecursiveCheckbox({
     if (!inserted) {
       const fallbackSel = window.getSelection();
       const textNode = document.createTextNode(plainText);
-      if (fallbackSel && fallbackSel.rangeCount > 0 && el.contains(fallbackSel.getRangeAt(0).commonAncestorContainer)) {
+      if (
+        fallbackSel &&
+        fallbackSel.rangeCount > 0 &&
+        el.contains(fallbackSel.getRangeAt(0).commonAncestorContainer)
+      ) {
         const range = fallbackSel.getRangeAt(0);
         range.deleteContents();
         range.insertNode(textNode);
@@ -683,7 +697,8 @@ export default function RecursiveCheckbox({
     return path.join(" > ");
   };
 
-  const isVanishingNow = !isSandbox && viewMode === "focus" && taskArchiveDelay <= 0 && task.is_completed && !isEditMode;
+  const isVanishingNow =
+    !isSandbox && viewMode === "focus" && taskArchiveDelay <= 0 && task.is_completed && !isEditMode;
   const isMenuOpen = activeTaskIdWithMenu === task.id;
 
   const showManagementActions = viewMode === "focus" && (isNormal || (isRoutine && isEditMode));
@@ -723,7 +738,7 @@ export default function RecursiveCheckbox({
   if (hasSearchMatch) {
     isCollapsed = false;
   } else if (viewMode === "focus") {
-    isCollapsed = optimisticCollapsed !== null ? optimisticCollapsed : task.is_collapsed ?? false;
+    isCollapsed = task.is_collapsed ?? false;
   } else {
     isCollapsed = localCollapsed;
   }
@@ -778,7 +793,9 @@ export default function RecursiveCheckbox({
   ];
 
   const colorStyles: Record<string, string> = {
-    none: isMenuOpen ? "bg-[#ebe8e2]/60 dark:bg-[#222]" : "md:hover:bg-[#ebe8e2]/60 md:dark:hover:bg-[#222]",
+    none: isMenuOpen
+      ? "bg-[#ebe8e2]/60 dark:bg-[#222]"
+      : "md:hover:bg-[#ebe8e2]/60 md:dark:hover:bg-[#222]",
     rose: isMenuOpen
       ? "bg-rose-100 dark:bg-rose-900/40 ring-1 ring-rose-200 dark:ring-rose-800"
       : "bg-rose-50 dark:bg-rose-900/20 ring-1 ring-rose-200 dark:ring-rose-900 md:hover:bg-rose-100 md:dark:hover:bg-rose-900/40",
@@ -897,7 +914,9 @@ export default function RecursiveCheckbox({
         setActiveTaskIdWithMenu(null);
       }}
       className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] text-xs font-medium transition-colors md:hover:bg-[#f0ede8] md:dark:hover:bg-[#2a2a2a] ${
-        destructive ? "text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20" : "text-[#3d3b33] dark:text-[#e0e0e0]"
+        destructive
+          ? "text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20"
+          : "text-[#3d3b33] dark:text-[#e0e0e0]"
       }`}
     >
       <Icon size={14} className={destructive ? "text-red-500" : "text-[#888] dark:text-[#a0a0a0]"} />
@@ -905,7 +924,9 @@ export default function RecursiveCheckbox({
     </button>
   );
 
-  const MenuDivider = () => <div className="h-px bg-[#e0ddd5] dark:bg-[#333] my-1 mx-2 shrink-0" />;
+  const MenuDivider = () => (
+    <div className="h-px bg-[#e0ddd5] dark:bg-[#333] my-1 mx-2 shrink-0" />
+  );
 
   const renderContextMenu = () => {
     if (!mounted || !isMenuOpen || !menuRect) return null;
@@ -921,7 +942,9 @@ export default function RecursiveCheckbox({
     let left = menuRect.right - 180;
     if (left < 16) left = 16;
 
-    const showBulkCollapseControls = Boolean(!isFlatList && hasNestedParents && onToggleCollapseAll);
+    const showBulkCollapseControls = Boolean(
+      !isFlatList && hasNestedParents && onToggleCollapseAll
+    );
     const canExpandAll = isCollapsed || hasCollapsedDescendant(task);
     const canCollapseAll = !isCollapsed;
 
@@ -941,14 +964,28 @@ export default function RecursiveCheckbox({
                   label="Add to Calendar"
                   onClick={() => {
                     if (isSandbox) {
-                      window.dispatchEvent(new CustomEvent("sandbox-add-calendar", { detail: { title: task.title } }));
+                      window.dispatchEvent(
+                        new CustomEvent("sandbox-add-calendar", { detail: { title: task.title } })
+                      );
                     } else {
-                      window.dispatchEvent(new CustomEvent("chronoa-add-to-calendar", { detail: { title: task.title } }));
+                      window.dispatchEvent(
+                        new CustomEvent("chronoa-add-to-calendar", {
+                          detail: { title: task.title },
+                        })
+                      );
                     }
                   }}
                 />
-                <MenuItem icon={Hourglass} label="Send to Stopwatch" onClick={() => handleSendToFocus("stopwatch")} />
-                <MenuItem icon={Timer} label="Send to Timer" onClick={() => handleSendToFocus("timer")} />
+                <MenuItem
+                  icon={Hourglass}
+                  label="Send to Stopwatch"
+                  onClick={() => handleSendToFocus("stopwatch")}
+                />
+                <MenuItem
+                  icon={Timer}
+                  label="Send to Timer"
+                  onClick={() => handleSendToFocus("timer")}
+                />
               </>
             )}
 
@@ -974,8 +1011,14 @@ export default function RecursiveCheckbox({
 
             {showManagementActions && (
               <>
-                {(showFocusOptions || (showBulkCollapseControls && (canExpandAll || canCollapseAll))) && <MenuDivider />}
-                <MenuItem icon={CornerDownRight} label="Add Subtask" onClick={() => onAdd(task.id)} />
+                {(showFocusOptions || (showBulkCollapseControls && (canExpandAll || canCollapseAll))) && (
+                  <MenuDivider />
+                )}
+                <MenuItem
+                  icon={CornerDownRight}
+                  label="Add Subtask"
+                  onClick={() => onAdd(task.id)}
+                />
 
                 <MenuDivider />
                 <div className="flex items-center justify-between px-1.5 py-1">
@@ -1083,7 +1126,12 @@ export default function RecursiveCheckbox({
                 {!hideDelete && (
                   <>
                     <MenuDivider />
-                    <MenuItem icon={Trash2} label="Delete" destructive onClick={() => onDelete(task.id, false)} />
+                    <MenuItem
+                      icon={Trash2}
+                      label="Delete"
+                      destructive
+                      onClick={() => onDelete(task.id, false)}
+                    />
                   </>
                 )}
               </>
@@ -1112,17 +1160,35 @@ export default function RecursiveCheckbox({
                 <MenuDivider />
               </>
             )}
-            <MenuItem icon={RotateCcw} label="Restore to Focus" onClick={() => onRestore(task.id, "from_archive")} />
+            <MenuItem
+              icon={RotateCcw}
+              label="Restore to Focus"
+              onClick={() => onRestore(task.id, "from_archive")}
+            />
             <MenuDivider />
-            <MenuItem icon={Trash2} label="Move to Trash" destructive onClick={() => onDelete(task.id, false)} />
+            <MenuItem
+              icon={Trash2}
+              label="Move to Trash"
+              destructive
+              onClick={() => onDelete(task.id, false)}
+            />
           </>
         )}
 
         {viewMode === "trash" && (
           <>
-            <MenuItem icon={RotateCcw} label="Restore from Trash" onClick={() => onRestore(task.id, "from_trash")} />
+            <MenuItem
+              icon={RotateCcw}
+              label="Restore from Trash"
+              onClick={() => onRestore(task.id, "from_trash")}
+            />
             <MenuDivider />
-            <MenuItem icon={Trash2} label="Delete Permanently" destructive onClick={() => onDelete(task.id, true)} />
+            <MenuItem
+              icon={Trash2}
+              label="Delete Permanently"
+              destructive
+              onClick={() => onDelete(task.id, true)}
+            />
           </>
         )}
       </div>,
@@ -1131,7 +1197,11 @@ export default function RecursiveCheckbox({
   };
 
   return (
-    <div ref={setNodeRef} style={sortableStyle} className={`flex flex-col w-full ${isVanishingNow ? "task-vanishing-soothing" : ""}`}>
+    <div
+      ref={setNodeRef}
+      style={sortableStyle}
+      className={`flex flex-col w-full ${isVanishingNow ? "task-vanishing-soothing" : ""}`}
+    >
       <div
         ref={containerRef}
         className={`group relative flex items-center gap-3 py-[7px] px-3 rounded-xl transition-all duration-150 ${activeColorStyle} ${
@@ -1144,7 +1214,11 @@ export default function RecursiveCheckbox({
             {...attributes}
             {...listeners}
             className={`cursor-grab active:cursor-grabbing text-[#c4c0b8] dark:text-[#555] lg:hover:text-[#c2956e] lg:dark:hover:text-[#b0855f] p-2 md:p-1 -ml-3 md:-ml-2 -mr-1 md:mr-1 transition-opacity touch-none select-none ${
-              isDragging ? "opacity-100" : isTouchDevice ? "opacity-50" : "opacity-30 lg:opacity-0 lg:group-hover:opacity-100"
+              isDragging
+                ? "opacity-100"
+                : isTouchDevice
+                ? "opacity-50"
+                : "opacity-30 lg:opacity-0 lg:group-hover:opacity-100"
             }`}
           >
             <GripVertical size={14} />
@@ -1166,7 +1240,9 @@ export default function RecursiveCheckbox({
               : "border-[#d4d0c8] dark:border-[#555] bg-white dark:bg-[#1a1a1a] md:hover:border-[#7ca982] md:hover:shadow-[0_0_0_3px_rgba(124,169,130,0.10)]"
           }`}
         >
-          {task.is_completed && <Check size={depth === 0 ? 10 : 9} strokeWidth={3} className="text-white" />}
+          {task.is_completed && (
+            <Check size={depth === 0 ? 10 : 9} strokeWidth={3} className="text-white" />
+          )}
         </button>
 
         {!isFlatList && hasChildren && (
@@ -1205,7 +1281,6 @@ export default function RecursiveCheckbox({
               }
               const newVal = !isCollapsed;
               if (viewMode === "focus") {
-                setOptimisticCollapsed(newVal);
                 onUpdate(task.id, { is_collapsed: newVal });
               } else {
                 setLocalCollapsed(newVal);
@@ -1228,8 +1303,10 @@ export default function RecursiveCheckbox({
           >
             <ChevronRight
               size={14}
-              className={`transition-transform duration-400 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                isCollapsed ? "rotate-0 opacity-100" : "rotate-90 opacity-100 lg:opacity-40 lg:group-hover:opacity-100"
+              className={`transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                isCollapsed
+                  ? "rotate-0 opacity-100"
+                  : "rotate-90 opacity-100 lg:opacity-40 lg:group-hover:opacity-100"
               }`}
             />
           </button>
@@ -1258,13 +1335,21 @@ export default function RecursiveCheckbox({
                 blurredByWindowSwitchRef.current = false;
               }}
               onMouseUp={() => {
-                if (textRef.current && document.hasFocus() && document.activeElement === textRef.current) {
+                if (
+                  textRef.current &&
+                  document.hasFocus() &&
+                  document.activeElement === textRef.current
+                ) {
                   const offset = getCaretOffset(textRef.current);
                   if (offset !== null) lastCaretOffsetRef.current = offset;
                 }
               }}
               onKeyUp={() => {
-                if (textRef.current && document.hasFocus() && document.activeElement === textRef.current) {
+                if (
+                  textRef.current &&
+                  document.hasFocus() &&
+                  document.activeElement === textRef.current
+                ) {
                   const offset = getCaretOffset(textRef.current);
                   if (offset !== null) lastCaretOffsetRef.current = offset;
                 }
@@ -1302,7 +1387,8 @@ export default function RecursiveCheckbox({
                 saveCurrentText();
                 lastBlurTimeRef.current = Date.now();
 
-                const windowDeactivated = !document.hasFocus() || document.visibilityState === "hidden";
+                const windowDeactivated =
+                  !document.hasFocus() || document.visibilityState === "hidden";
                 if (windowDeactivated) {
                   blurredByWindowSwitchRef.current = true;
                   return;
@@ -1311,14 +1397,20 @@ export default function RecursiveCheckbox({
                 // Briefly defer collapse so browsers firing blur 1ms before window.blur don't reset the live DOM
                 if (blurCollapseTimeoutRef.current) clearTimeout(blurCollapseTimeoutRef.current);
                 blurCollapseTimeoutRef.current = setTimeout(() => {
-                  if (blurredByWindowSwitchRef.current || !document.hasFocus() || document.visibilityState === "hidden") {
+                  if (
+                    blurredByWindowSwitchRef.current ||
+                    !document.hasFocus() ||
+                    document.visibilityState === "hidden"
+                  ) {
                     blurredByWindowSwitchRef.current = true;
                     return;
                   }
                   isActiveEditorRef.current = false;
                   lastCaretOffsetRef.current = null;
                   setIsExpanded(false);
-                  const latestTitle = textRef.current ? readEditableText(textRef.current).trim() || "New Item" : "New Item";
+                  const latestTitle = textRef.current
+                    ? readEditableText(textRef.current).trim() || "New Item"
+                    : "New Item";
                   setLocalTitle(latestTitle);
                   if (hasEditedRef.current) {
                     hasEditedRef.current = false;
@@ -1327,25 +1419,40 @@ export default function RecursiveCheckbox({
                 }, 40);
               }}
               onKeyDown={(e) => {
-                if (hotkeysEnabled && e.shiftKey && e.key === "ArrowUp" && !disabledHotkeys?.includes("focus_up")) {
+                if (
+                  hotkeysEnabled &&
+                  e.shiftKey &&
+                  e.key === "ArrowUp" &&
+                  !disabledHotkeys?.includes("focus_up")
+                ) {
                   e.preventDefault();
-                  const inputs = Array.from(document.querySelectorAll(".task-input-field")) as HTMLElement[];
+                  const inputs = Array.from(
+                    document.querySelectorAll(".task-input-field")
+                  ) as HTMLElement[];
                   const idx = inputs.findIndex((el) => el.getAttribute("data-task-id") === task.id);
                   if (idx > 0) inputs[idx - 1].focus();
                   return;
                 }
-                if (hotkeysEnabled && e.shiftKey && e.key === "ArrowDown" && !disabledHotkeys?.includes("focus_down")) {
+                if (
+                  hotkeysEnabled &&
+                  e.shiftKey &&
+                  e.key === "ArrowDown" &&
+                  !disabledHotkeys?.includes("focus_down")
+                ) {
                   e.preventDefault();
                   const focusNext = () => {
-                    const inputs = Array.from(document.querySelectorAll(".task-input-field")) as HTMLElement[];
-                    const idx = inputs.findIndex((el) => el.getAttribute("data-task-id") === task.id);
+                    const inputs = Array.from(
+                      document.querySelectorAll(".task-input-field")
+                    ) as HTMLElement[];
+                    const idx = inputs.findIndex(
+                      (el) => el.getAttribute("data-task-id") === task.id
+                    );
                     if (idx !== -1 && idx < inputs.length - 1) inputs[idx + 1].focus();
                   };
 
                   if (!isFlatList && isCollapsed && hasChildren) {
                     const newVal = false;
                     if (viewMode === "focus") {
-                      setOptimisticCollapsed(newVal);
                       onUpdate(task.id, { is_collapsed: newVal });
                     } else {
                       setLocalCollapsed(newVal);
@@ -1361,12 +1468,22 @@ export default function RecursiveCheckbox({
                   return;
                 }
 
-                if (hotkeysEnabled && e.altKey && e.key === "ArrowUp" && !disabledHotkeys?.includes("up")) {
+                if (
+                  hotkeysEnabled &&
+                  e.altKey &&
+                  e.key === "ArrowUp" &&
+                  !disabledHotkeys?.includes("up")
+                ) {
                   e.preventDefault();
                   if (canMoveUp) onMoveUp(task);
                   return;
                 }
-                if (hotkeysEnabled && e.altKey && e.key === "ArrowDown" && !disabledHotkeys?.includes("down")) {
+                if (
+                  hotkeysEnabled &&
+                  e.altKey &&
+                  e.key === "ArrowDown" &&
+                  !disabledHotkeys?.includes("down")
+                ) {
                   e.preventDefault();
                   if (canMoveDown) onMoveDown(task);
                   return;
@@ -1397,7 +1514,9 @@ export default function RecursiveCheckbox({
                 if (e.key === "Tab") {
                   const isDisabledHotkey =
                     !hotkeysEnabled ||
-                    (e.shiftKey ? disabledHotkeys?.includes("unindent") : disabledHotkeys?.includes("indent"));
+                    (e.shiftKey
+                      ? disabledHotkeys?.includes("unindent")
+                      : disabledHotkeys?.includes("indent"));
                   if (!isDisabledHotkey) {
                     e.preventDefault();
                     saveCurrentText();
@@ -1411,12 +1530,23 @@ export default function RecursiveCheckbox({
               }}
               style={
                 !isExpanded
-                  ? { display: "-webkit-box", WebkitLineClamp: 10, WebkitBoxOrient: "vertical", overflow: "hidden" }
+                  ? {
+                      display: "-webkit-box",
+                      WebkitLineClamp: 10,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
+                    }
                   : { display: "block" }
               }
               className={`task-input-field break-words whitespace-pre-wrap flex-1 min-w-[50px] transition-all duration-200 outline-none ${titleSize} ${titleWeight} ${
-                allowTextEdit ? "cursor-text border-b border-transparent focus:border-[#c2956e]/30 pb-[1px]" : "cursor-default"
-              } ${isStruckThrough ? "text-[#c4c0b8] dark:text-[#555] line-through" : "text-[#3d3b33] dark:text-[#e0e0e0]"}`}
+                allowTextEdit
+                  ? "cursor-text border-b border-transparent focus:border-[#c2956e]/30 pb-[1px]"
+                  : "cursor-default"
+              } ${
+                isStruckThrough
+                  ? "text-[#c4c0b8] dark:text-[#555] line-through"
+                  : "text-[#3d3b33] dark:text-[#e0e0e0]"
+              }`}
             >
               {renderTitle()}
             </span>
@@ -1425,7 +1555,12 @@ export default function RecursiveCheckbox({
               <div className="flex items-center gap-1 shrink-0 px-1 opacity-80">
                 {descendantColors.map((c) => {
                   const colorObj = availableColors.find((ac) => ac.id === c);
-                  return colorObj ? <div key={c} className={`w-1.5 h-1.5 rounded-full ${colorObj.bg.split(" ")[0]}`} /> : null;
+                  return colorObj ? (
+                    <div
+                      key={c}
+                      className={`w-1.5 h-1.5 rounded-full ${colorObj.bg.split(" ")[0]}`}
+                    />
+                  ) : null;
                 })}
               </div>
             )}
@@ -1444,12 +1579,16 @@ export default function RecursiveCheckbox({
             </button>
           )}
 
-          {(viewMode === "archive" || (viewMode === "trash" && task.is_completed)) && task.completed_at && (
-            <div className="flex items-center gap-1.5 mt-1 text-[9px] font-bold text-[#c2956e] uppercase tracking-widest">
-              <Clock size={10} /> Completed {new Date(task.completed_at).toLocaleDateString()} at{" "}
-              {new Date(task.completed_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-            </div>
-          )}
+          {(viewMode === "archive" || (viewMode === "trash" && task.is_completed)) &&
+            task.completed_at && (
+              <div className="flex items-center gap-1.5 mt-1 text-[9px] font-bold text-[#c2956e] uppercase tracking-widest">
+                <Clock size={10} /> Completed {new Date(task.completed_at).toLocaleDateString()} at{" "}
+                {new Date(task.completed_at).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+              </div>
+            )}
 
           {viewMode === "trash" && (
             <div
@@ -1494,7 +1633,7 @@ export default function RecursiveCheckbox({
         </div>
       </div>
 
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {!isFlatList && !isCollapsed && hasChildren && (
           <motion.div
             key={`children-${task.id}`}
@@ -1502,7 +1641,7 @@ export default function RecursiveCheckbox({
             animate={{ height: "auto", opacity: 1, transitionEnd: { overflow: "visible" } }}
             exit={{ height: 0, opacity: 0, overflow: "hidden" }}
             style={{ overflow: "hidden" }}
-            transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
           >
             <div className="ml-[34px] mt-[1px] mb-[2px] pl-4 border-l border-[#ebe8e2] dark:border-[#2a2a2a] space-y-[1px]">
               {viewMode === "focus" && !isSandbox ? (

@@ -1,7 +1,7 @@
 // frontend/components/home/clocks/MechanicalClocks.tsx
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ClockFaceProps } from "./ClassicAndEditorialClocks";
 
 const MONO_FONT = { fontFamily: "var(--font-jetbrains-mono), monospace" };
@@ -29,57 +29,59 @@ const DIAL_TICKS = Array.from({ length: 60 }, (_, i) => {
   };
 });
 
-export function ChronoDialClock({ time, parts, showSeconds, use24Hour }: ClockFaceProps) {
+export function ChronoDialClock({ parts, showSeconds, use24Hour }: ClockFaceProps) {
   const handRef = useRef<SVGGElement>(null);
   const arcRef = useRef<SVGCircleElement>(null);
+  const secondsRef = useRef<HTMLSpanElement>(null);
 
-  const minuteFraction = (time.getMinutes() + time.getSeconds() / 60) / 60;
-  const secondFraction = (time.getSeconds() + time.getMilliseconds() / 1000) / 60;
-  const initialFraction = showSeconds ? secondFraction : minuteFraction;
-  const initialDeg = (initialFraction * 360).toFixed(2);
-  const initialOffset = (DIAL_CIRCUMFERENCE * (1 - initialFraction)).toFixed(2);
-
-  useEffect(() => {
-    if (!showSeconds) {
-      // Clear any leftover inline offset from sweeping and snap back to minutes
-      const now = new Date();
-      const minFrac = (now.getMinutes() + now.getSeconds() / 60) / 60;
-      const deg = (minFrac * 360).toFixed(2);
-      const offset = (DIAL_CIRCUMFERENCE * (1 - minFrac)).toFixed(2);
-
-      if (handRef.current) {
-        handRef.current.setAttribute("transform", `rotate(${deg} ${DIAL_CENTER} ${DIAL_CENTER})`);
-      }
-      if (arcRef.current) {
-        arcRef.current.style.strokeDashoffset = "";
-        arcRef.current.setAttribute("stroke-dashoffset", offset);
-      }
-      return;
+  const applyDialPosition = (fraction: number) => {
+    const normalized = ((fraction % 1) + 1) % 1;
+    if (handRef.current) {
+      handRef.current.setAttribute(
+        "transform",
+        `rotate(${(normalized * 360).toFixed(2)} ${DIAL_CENTER} ${DIAL_CENTER})`
+      );
     }
+    if (arcRef.current) {
+      arcRef.current.setAttribute(
+        "stroke-dashoffset",
+        (DIAL_CIRCUMFERENCE * (1 - normalized)).toFixed(2)
+      );
+    }
+  };
+
+  // Drive hand, arc, and seconds readout from the same frame timestamp so React never stomps the sweep
+  useLayoutEffect(() => {
+    if (!showSeconds) return;
 
     let rafId = 0;
+    let lastSec = -1;
 
     const sweep = () => {
       const now = new Date();
-      const frac = (now.getSeconds() + now.getMilliseconds() / 1000) / 60;
-      if (handRef.current) {
-        handRef.current.setAttribute(
-          "transform",
-          `rotate(${(frac * 360).toFixed(2)} ${DIAL_CENTER} ${DIAL_CENTER})`
-        );
+      const secs = now.getSeconds();
+      const frac = (secs + now.getMilliseconds() / 1000) / 60;
+
+      applyDialPosition(frac);
+
+      if (secondsRef.current && secs !== lastSec) {
+        lastSec = secs;
+        secondsRef.current.textContent = `${secs.toString().padStart(2, "0")}S`;
       }
-      if (arcRef.current) {
-        arcRef.current.setAttribute(
-          "stroke-dashoffset",
-          (DIAL_CIRCUMFERENCE * (1 - frac)).toFixed(2)
-        );
-      }
+
       rafId = requestAnimationFrame(sweep);
     };
 
-    rafId = requestAnimationFrame(sweep);
+    sweep();
     return () => cancelAnimationFrame(rafId);
   }, [showSeconds]);
+
+  useLayoutEffect(() => {
+    if (showSeconds) return;
+    const now = new Date();
+    const minFrac = (now.getMinutes() + now.getSeconds() / 60) / 60;
+    applyDialPosition(minFrac);
+  }, [showSeconds, parts.rawMinutes, parts.rawSeconds]);
 
   return (
     <div className="relative w-[248px] h-[248px] sm:w-[280px] sm:h-[280px] md:w-[318px] md:h-[318px] flex items-center justify-center select-none pointer-events-none">
@@ -125,7 +127,6 @@ export function ChronoDialClock({ time, parts, showSeconds, use24Hour }: ClockFa
           strokeWidth="2"
           strokeLinecap="round"
           strokeDasharray={DIAL_CIRCUMFERENCE}
-          strokeDashoffset={initialOffset}
           transform={`rotate(-90 ${DIAL_CENTER} ${DIAL_CENTER})`}
           opacity="0.72"
         />
@@ -145,7 +146,7 @@ export function ChronoDialClock({ time, parts, showSeconds, use24Hour }: ClockFa
         ))}
 
         {/* Peripheral Orbital Marker / Hand */}
-        <g ref={handRef} transform={`rotate(${initialDeg} ${DIAL_CENTER} ${DIAL_CENTER})`}>
+        <g ref={handRef}>
           <line
             x1={DIAL_CENTER}
             y1={28}
@@ -178,11 +179,10 @@ export function ChronoDialClock({ time, parts, showSeconds, use24Hour }: ClockFa
           </span>
           {showSeconds && (
             <span
+              ref={secondsRef}
               className="text-[11px] sm:text-xs md:text-sm font-medium tracking-[0.22em] tabular-nums mt-1"
               style={{ ...MONO_FONT, color: "var(--clk-accent)" }}
-            >
-              {parts.seconds}S
-            </span>
+            />
           )}
         </div>
 
@@ -562,7 +562,10 @@ export function DotMatrixClock({ parts, showSeconds, use24Hour }: ClockFaceProps
 
         {showSeconds && (
           <>
-            <MatrixColon pulse={!colonLit} className="w-[7px] h-[34px] sm:w-[9px] sm:h-[45px] md:w-[11px] md:h-[62px]" />
+            <MatrixColon
+              pulse={!colonLit}
+              className="w-[7px] h-[34px] sm:w-[9px] sm:h-[45px] md:w-[11px] md:h-[62px]"
+            />
             <div className="flex items-center gap-1 sm:gap-1.5">
               <MatrixDigit digit={parts.seconds[0]} className={secDigitSize} accent />
               <MatrixDigit digit={parts.seconds[1]} className={secDigitSize} accent />

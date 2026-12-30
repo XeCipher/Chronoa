@@ -49,9 +49,35 @@ export default function CenterClock({
   const activeUse24Hour = use24Hour ?? store24Hour;
 
   useEffect(() => {
-    setTime(new Date());
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timeoutId: ReturnType<typeof setTimeout>;
+    let isActive = true;
+
+    // Align ticks to the start of each real second so digital readouts and sweeping dials stay locked
+    const syncAndSchedule = () => {
+      if (!isActive) return;
+      const now = Date.now();
+      setTime(new Date(now));
+      clearTimeout(timeoutId);
+      const delay = 1000 - (now % 1000);
+      timeoutId = setTimeout(syncAndSchedule, delay);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncAndSchedule();
+      }
+    };
+
+    syncAndSchedule();
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", syncAndSchedule);
+
+    return () => {
+      isActive = false;
+      clearTimeout(timeoutId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", syncAndSchedule);
+    };
   }, []);
 
   if (!time) {
