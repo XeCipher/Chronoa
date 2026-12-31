@@ -9,6 +9,7 @@ import { supabase } from "@/lib/supabase";
 import { parseICS, exportICS } from "@/lib/icsParser";
 import { CalendarSource, CalendarEvent } from "@/types/app.types";
 import { HOME_CLOCK_STYLES, HomeClockStyle, isValidHomeClockStyle } from "@/lib/clockStyles";
+import { clearTaskStorageCaches, resetAllTaskSyncStores } from "@/lib/taskSync";
 import CenterClock from "@/components/home/CenterClock";
 import SceneryBackground from "@/components/home/SceneryBackground";
 import { ClockStyleGlyph } from "@/components/home/ClockStyleGlyph";
@@ -833,6 +834,8 @@ export default function SettingsPage() {
     localStorage.removeItem("chronoa_cache_cal_sources");
     localStorage.removeItem("chronoa_cache_weather");
     localStorage.removeItem("chronoa_cache_weather_city");
+    clearTaskStorageCaches();
+    resetAllTaskSyncStores();
     window.location.href = "/";
   };
 
@@ -859,6 +862,7 @@ export default function SettingsPage() {
             }
             setLastVisitedPage("/");
             await supabase.auth.signOut();
+            resetAllTaskSyncStores();
             localStorage.clear();
             sessionStorage.clear();
             window.location.replace("/");

@@ -7,6 +7,24 @@ import { supabase } from "@/lib/supabase";
 import { Task } from "@/types/app.types";
 import RecursiveCheckbox from "../ui/RecursiveCheckbox";
 import {
+  compareTasks,
+  fetchTasksFromServer,
+  flushTaskStore,
+  getCachedTaskUserId,
+  getCurrentTasks,
+  getTaskStoreSnapshot,
+  hasTaskPendingDelete,
+  hydrateTaskStore,
+  queueDeleteTasks,
+  queueInsertTask,
+  queuePatchTasks,
+  resolveTaskUserId,
+  setTaskStoreDragging,
+  subscribeTaskStore,
+  type TaskPatchEntry,
+  type TaskSnapshot,
+} from "@/lib/taskSync";
+import {
   Plus,
   Edit3,
   CheckCircle2,
@@ -14,6 +32,8 @@ import {
   ChevronUp,
   GripVertical,
   Check,
+  CloudOff,
+  RefreshCw,
 } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 
@@ -93,25 +113,6 @@ const countSubtasks = (node: Task): number => {
   return total;
 };
 
-// Keep offline-queued parent inserts ahead of their child subtasks to satisfy FK order
-const sortPendingInserts = (list: Task[]): Task[] => {
-  const byId = new Map(list.map((t) => [t.id, t]));
-  const result: Task[] = [];
-  const visited = new Set<string>();
-
-  const visit = (t: Task) => {
-    if (visited.has(t.id)) return;
-    visited.add(t.id);
-    if (t.parent_id && byId.has(t.parent_id)) {
-      visit(byId.get(t.parent_id)!);
-    }
-    result.push(t);
-  };
-
-  list.forEach(visit);
-  return result;
-};
-
 const OVERLAY_COLOR_STYLES: Record<string, string> = {
   none: "bg-white/95 dark:bg-[#1e1e1e]/95 ring-1 ring-[#c2956e]/40 dark:ring-[#b0855f]/50",
   rose: "bg-rose-50/95 dark:bg-rose-950/95 ring-1 ring-rose-300 dark:ring-rose-800",
@@ -170,13 +171,20 @@ function TaskDragOverlay({ task, depth }: { task: Task; depth: number }) {
 }
 
 export default function TaskSection({ type, title, viewMode = "focus", searchQuery = "" }: Props) {
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [snapshot, setSnapshot] = useState<TaskSnapshot>({
+    tasks: [],
+    isLoading: true,
+    syncStatus: "idle",
+  });
   const [isEditMode, setIsEditMode] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
   const [newTaskId, setNewTaskId] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [dropAnimEnabled, setDropAnimEnabled] = useState(true);
+
+  const tasks = snapshot.tasks;
+  const isLoading = snapshot.isLoading;
+  const syncStatus = snapshot.syncStatus;
 
   const {
     taskArchiveDelay,
@@ -190,422 +198,123 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     setActiveTaskIdWithMenu,
   } = useUiStore();
 
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const sectionRef = useRef<HTMLDivElement>(null);
-
-  const tasksRef = useRef<Task[]>(tasks);
-  const isLoadingRef = useRef<boolean>(isLoading);
-  isLoadingRef.current = isLoading;
-
-  const userIdRef = useRef<string | null>(null);
   const isDraggingRef = useRef(false);
+  const isResolvingAddRef = useRef(false);
 
-  // Ordered sync queue & optimistic overlay prevent slow/out-of-order requests from reverting UI
-  const lastMutateTime = useRef<number>(0);
-  const lastFetchRef = useRef<number>(0);
-  const fetchSeqRef = useRef<number>(0);
-  const syncChainRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingSyncCountRef = useRef<number>(0);
-  const needsTrailingFetchRef = useRef<boolean>(false);
-  const trailingFetchTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const hasFailedSyncRef = useRef<boolean>(false);
+  const isCollapsedMobile = type === "routine" ? mobileRoutineCollapsed : false;
+  const delayMs = taskArchiveDelay <= 0 ? 1000 : taskArchiveDelay * 60 * 1000;
 
-  const pendingInsertsRef = useRef<Map<string, Task>>(new Map());
-  const pendingPatchesRef = useRef<Map<string, Partial<Task>>>(new Map());
-  const pendingDeletesRef = useRef<Set<string>>(new Set());
-  const fieldVersionsRef = useRef<Map<string, number>>(new Map());
-  const fetchTasksRef = useRef<(isBackgroundSync?: boolean) => Promise<void>>(async () => {});
-
-  const markMutated = useCallback(() => {
-    lastMutateTime.current = Date.now();
+  useEffect(() => {
+    setMounted(true);
   }, []);
 
-  const applyTasksUpdate = useCallback((updater: (prev: Task[]) => Task[]) => {
-    const next = updater(tasksRef.current);
-    if (next === tasksRef.current) return;
-    tasksRef.current = next;
-    setTasks(next);
-  }, []);
+  // Hydrate from local cache + persisted pending queue and subscribe to live store updates
+  useEffect(() => {
+    const syncFromStore = () => {
+      setSnapshot(getTaskStoreSnapshot(type));
+    };
 
-  const resolveUserId = useCallback(async (): Promise<string | null> => {
-    if (userIdRef.current) return userIdRef.current;
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      if (session?.user?.id) {
-        userIdRef.current = session.user.id;
-        return session.user.id;
-      }
-    } catch {}
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (user?.id) {
-        userIdRef.current = user.id;
-        return user.id;
-      }
-    } catch {}
-    return null;
-  }, []);
+    const unsubscribe = subscribeTaskStore(type, syncFromStore);
+    hydrateTaskStore(type);
+    syncFromStore();
+    void fetchTasksFromServer(type, false);
 
-  const recordPatch = useCallback((id: string, updates: Partial<Task>) => {
-    const existing = pendingPatchesRef.current.get(id) || {};
-    pendingPatchesRef.current.set(id, { ...existing, ...updates });
+    const channelId = `rt_${type}_${Math.random().toString(36).substring(7)}`;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let hasSubscribedOnce = false;
 
-    const versions: Record<string, number> = {};
-    (Object.keys(updates) as (keyof Task)[]).forEach((key) => {
-      const keyStr = String(key);
-      const verKey = `${id}:${keyStr}`;
-      const nextVer = (fieldVersionsRef.current.get(verKey) || 0) + 1;
-      fieldVersionsRef.current.set(verKey, nextVer);
-      versions[keyStr] = nextVer;
-    });
-    return versions;
-  }, []);
+    const channel = supabase
+      .channel(channelId)
+      .on("postgres_changes", { event: "*", schema: "public", table: "tasks" }, (payload) => {
+        const changedType =
+          (payload.new as { task_type?: string } | null)?.task_type ||
+          (payload.old as { task_type?: string } | null)?.task_type;
+        if (changedType && changedType !== type) return;
 
-  const snapshotTaskPatch = useCallback((id: string) => {
-    const patch = pendingPatchesRef.current.get(id);
-    if (!patch) return null;
-    const payload: Partial<Task> = { ...patch };
-    const versions: Record<string, number> = {};
-    (Object.keys(payload) as (keyof Task)[]).forEach((key) => {
-      const keyStr = String(key);
-      versions[keyStr] = fieldVersionsRef.current.get(`${id}:${keyStr}`) || 0;
-    });
-    return { payload, versions };
-  }, []);
-
-  const clearConfirmedFields = useCallback(
-    (id: string, snapshotVersions: Record<string, number>) => {
-      const existing = pendingPatchesRef.current.get(id);
-      if (!existing) return;
-
-      const next: Partial<Task> = { ...existing };
-      let hasRemaining = false;
-
-      (Object.keys(next) as (keyof Task)[]).forEach((key) => {
-        const keyStr = String(key);
-        const confirmedVer = snapshotVersions[keyStr];
-        const latestVer = fieldVersionsRef.current.get(`${id}:${keyStr}`) || 0;
-        if (confirmedVer !== undefined && latestVer <= confirmedVer) {
-          delete next[key];
-        } else {
-          hasRemaining = true;
-        }
-      });
-
-      if (hasRemaining) {
-        pendingPatchesRef.current.set(id, next);
-      } else {
-        pendingPatchesRef.current.delete(id);
-      }
-    },
-    []
-  );
-
-  const cleanupDeletedTaskMetadata = useCallback((ids: string[]) => {
-    const idSet = new Set(ids);
-    ids.forEach((id) => {
-      pendingDeletesRef.current.delete(id);
-      pendingInsertsRef.current.delete(id);
-      pendingPatchesRef.current.delete(id);
-    });
-    Array.from(fieldVersionsRef.current.keys()).forEach((key) => {
-      const sepIdx = key.indexOf(":");
-      if (sepIdx !== -1 && idSet.has(key.slice(0, sepIdx))) {
-        fieldVersionsRef.current.delete(key);
-      }
-    });
-  }, []);
-
-  const mergeServerTasks = useCallback((serverTasks: Task[]): Task[] => {
-    const pendingDeletes = pendingDeletesRef.current;
-    const pendingInserts = pendingInsertsRef.current;
-    const pendingPatches = pendingPatchesRef.current;
-
-    const merged = serverTasks
-      .filter((t) => !pendingDeletes.has(t.id))
-      .map((t) => {
-        const patch = pendingPatches.get(t.id);
-        return patch ? { ...t, ...patch } : t;
-      });
-
-    const seenIds = new Set(merged.map((t) => t.id));
-    pendingInserts.forEach((task, id) => {
-      if (!pendingDeletes.has(id) && !seenIds.has(id)) {
-        const patch = pendingPatches.get(id);
-        merged.push(patch ? { ...task, ...patch } : task);
-        seenIds.add(id);
-      }
-    });
-
-    merged.sort((a, b) => a.position - b.position);
-    return merged;
-  }, []);
-
-  const enqueueSync = useCallback((op: () => Promise<void>) => {
-    pendingSyncCountRef.current += 1;
-    syncChainRef.current = syncChainRef.current
-      .then(async () => {
-        try {
-          await op();
-        } catch (err) {
-          console.error("Task sync error:", err);
-          hasFailedSyncRef.current = true;
-        }
+        if (timeoutId) clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => {
+          void fetchTasksFromServer(type, true);
+        }, 400);
       })
-      .finally(() => {
-        pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
-        if (pendingSyncCountRef.current === 0 && needsTrailingFetchRef.current) {
-          needsTrailingFetchRef.current = false;
-          if (trailingFetchTimerRef.current) clearTimeout(trailingFetchTimerRef.current);
-          trailingFetchTimerRef.current = setTimeout(() => {
-            trailingFetchTimerRef.current = null;
-            fetchTasksRef.current(true);
-          }, 1600);
-        }
-      });
-  }, []);
-
-  const runInsertTask = useCallback(
-    async (taskId: string): Promise<boolean> => {
-      if (pendingDeletesRef.current.has(taskId)) {
-        pendingInsertsRef.current.delete(taskId);
-        return true;
-      }
-
-      const base = pendingInsertsRef.current.get(taskId);
-      if (!base) return true;
-
-      const patchSnap = snapshotTaskPatch(taskId);
-      const merged = patchSnap ? { ...base, ...patchSnap.payload } : base;
-
-      const insertPayload: Record<string, any> = {
-        id: merged.id,
-        user_id: merged.user_id,
-        title: merged.title,
-        task_type: type,
-        parent_id: merged.parent_id,
-        position: merged.position,
-      };
-
-      if (patchSnap) {
-        (
-          [
-            "is_completed",
-            "completed_at",
-            "is_collapsed",
-            "color",
-            "keep_alive",
-            "deleted_at",
-          ] as const
-        ).forEach((key) => {
-          if (Object.prototype.hasOwnProperty.call(patchSnap.payload, key)) {
-            insertPayload[key] = patchSnap.payload[key];
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasSubscribedOnce) {
+            flushTaskStore(type);
           }
-        });
-      }
-
-      const { error } = await supabase.from("tasks").insert(insertPayload);
-      if (error) {
-        // Treat duplicate key as already created so offline retries stay idempotent
-        if (error.code === "23505") {
-          pendingInsertsRef.current.delete(taskId);
-          return true;
-        }
-        console.error("Failed to insert task:", error);
-        hasFailedSyncRef.current = true;
-        return false;
-      }
-
-      markMutated();
-      pendingInsertsRef.current.delete(taskId);
-      if (patchSnap) clearConfirmedFields(taskId, patchSnap.versions);
-      return true;
-    },
-    [type, snapshotTaskPatch, clearConfirmedFields, markMutated]
-  );
-
-  const runTaskPatch = useCallback(
-    async (id: string): Promise<boolean> => {
-      if (pendingDeletesRef.current.has(id) || pendingInsertsRef.current.has(id)) {
-        return true;
-      }
-      const snap = snapshotTaskPatch(id);
-      if (!snap || Object.keys(snap.payload).length === 0) return true;
-
-      const { error } = await supabase.from("tasks").update(snap.payload).eq("id", id);
-      if (error) {
-        console.error("Failed to update task:", error);
-        hasFailedSyncRef.current = true;
-        return false;
-      }
-
-      markMutated();
-      clearConfirmedFields(id, snap.versions);
-      return true;
-    },
-    [snapshotTaskPatch, clearConfirmedFields, markMutated]
-  );
-
-  const runBatchPatch = useCallback(
-    async (ids: string[], updates: Partial<Task>): Promise<boolean> => {
-      const keys = Object.keys(updates) as (keyof Task)[];
-      if (keys.length === 0 || ids.length === 0) return true;
-
-      const uniqueIds = Array.from(new Set(ids));
-      const eligibleIds: string[] = [];
-      const capturedVersions = new Map<string, Record<string, number>>();
-
-      for (const id of uniqueIds) {
-        if (pendingDeletesRef.current.has(id) || pendingInsertsRef.current.has(id)) continue;
-        const patch = pendingPatchesRef.current.get(id);
-        if (!patch) continue;
-
-        const stillMatches = keys.every(
-          (k) =>
-            Object.prototype.hasOwnProperty.call(patch, k) && patch[k] === updates[k]
-        );
-        if (!stillMatches) continue;
-
-        const verMap: Record<string, number> = {};
-        keys.forEach((k) => {
-          const keyStr = String(k);
-          verMap[keyStr] = fieldVersionsRef.current.get(`${id}:${keyStr}`) || 0;
-        });
-
-        eligibleIds.push(id);
-        capturedVersions.set(id, verMap);
-      }
-
-      if (eligibleIds.length === 0) return true;
-
-      const { error } = await supabase.from("tasks").update(updates).in("id", eligibleIds);
-      if (error) {
-        console.error("Failed to batch update tasks:", error);
-        hasFailedSyncRef.current = true;
-        return false;
-      }
-
-      markMutated();
-      eligibleIds.forEach((id) => {
-        const verMap = capturedVersions.get(id);
-        if (verMap) clearConfirmedFields(id, verMap);
-      });
-      return true;
-    },
-    [clearConfirmedFields, markMutated]
-  );
-
-  const runPositionUpdates = useCallback(
-    async (updates: { id: string; updates: { position: number } }[]): Promise<boolean> => {
-      const eligible: { id: string; position: number; versions: Record<string, number> }[] = [];
-
-      updates.forEach(({ id, updates: posUpdate }) => {
-        if (pendingDeletesRef.current.has(id) || pendingInsertsRef.current.has(id)) return;
-        const patch = pendingPatchesRef.current.get(id);
-        if (
-          !patch ||
-          !Object.prototype.hasOwnProperty.call(patch, "position") ||
-          patch.position !== posUpdate.position
-        ) {
-          return;
-        }
-        eligible.push({
-          id,
-          position: posUpdate.position,
-          versions: { position: fieldVersionsRef.current.get(`${id}:position`) || 0 },
-        });
-      });
-
-      if (eligible.length === 0) return true;
-
-      const results = await Promise.all(
-        eligible.map((item) =>
-          supabase
-            .from("tasks")
-            .update({ position: item.position })
-            .eq("id", item.id)
-            .then((res) => ({ item, error: res.error }))
-        )
-      );
-
-      let ok = true;
-      results.forEach(({ item, error }) => {
-        if (error) {
-          console.error("Failed to update task position:", error);
-          hasFailedSyncRef.current = true;
-          ok = false;
-        } else {
-          clearConfirmedFields(item.id, item.versions);
+          hasSubscribedOnce = true;
         }
       });
 
-      if (results.some((r) => !r.error)) {
-        markMutated();
+    // Gentle fallback poll in case a mobile WebSocket silently drops while the tab stays visible
+    const fallbackInterval = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        flushTaskStore(type);
       }
-      return ok;
-    },
-    [clearConfirmedFields, markMutated]
-  );
+    }, 20000);
 
-  const runDeleteTaskIds = useCallback(
-    async (ids: string[]): Promise<boolean> => {
-      const activeIds = ids.filter((id) => pendingDeletesRef.current.has(id));
-      if (activeIds.length === 0) return true;
+    const handleRefetch = () => {
+      void fetchTasksFromServer(type, false);
+    };
 
-      const { error } = await supabase.from("tasks").delete().in("id", activeIds);
-      if (error) {
-        console.error("Failed to delete tasks permanently:", error);
-        hasFailedSyncRef.current = true;
-        return false;
+    window.addEventListener("chronoa-tasks-refetch", handleRefetch);
+
+    return () => {
+      unsubscribe();
+      void supabase.removeChannel(channel);
+      clearInterval(fallbackInterval);
+      if (timeoutId) clearTimeout(timeoutId);
+      window.removeEventListener("chronoa-tasks-refetch", handleRefetch);
+      if (isDraggingRef.current) {
+        isDraggingRef.current = false;
+        setTaskStoreDragging(type, false);
       }
+    };
+  }, [type]);
 
-      markMutated();
-      cleanupDeletedTaskMetadata(activeIds);
-      return true;
-    },
-    [cleanupDeletedTaskMetadata, markMutated]
-  );
+  // Schedule a single timeout for the next completed task due to archive instead of ticking every second
+  useEffect(() => {
+    if (viewMode !== "focus" || isEditMode || taskArchiveDelay < 0) return;
 
-  const flushPendingChanges = useCallback(() => {
-    if (pendingSyncCountRef.current > 0) return;
+    const current = Date.now();
+    let nextExpireAt = Infinity;
 
-    const hasPending =
-      pendingInsertsRef.current.size > 0 ||
-      pendingPatchesRef.current.size > 0 ||
-      pendingDeletesRef.current.size > 0;
-    if (!hasPending) return;
-
-    enqueueSync(async () => {
-      let hadError = false;
-
-      const insertsToFlush = sortPendingInserts(Array.from(pendingInsertsRef.current.values()));
-      for (const task of insertsToFlush) {
-        const ok = await runInsertTask(task.id);
-        if (!ok) hadError = true;
+    for (const t of tasks) {
+      if (t.deleted_at !== null || !t.is_completed || !t.completed_at) continue;
+      const expireAt = new Date(t.completed_at).getTime() + delayMs;
+      if (expireAt > current && expireAt < nextExpireAt) {
+        nextExpireAt = expireAt;
       }
+    }
 
-      const patchIds = Array.from(pendingPatchesRef.current.keys());
-      for (const id of patchIds) {
-        const ok = await runTaskPatch(id);
-        if (!ok) hadError = true;
-      }
+    if (!Number.isFinite(nextExpireAt)) return;
 
-      const deleteIds = Array.from(pendingDeletesRef.current);
-      if (deleteIds.length > 0) {
-        const ok = await runDeleteTaskIds(deleteIds);
-        if (!ok) hadError = true;
-      }
+    const waitMs = Math.max(80, nextExpireAt - current + 50);
+    const timer = setTimeout(() => {
+      setNow(Date.now());
+    }, waitMs);
 
-      if (!hadError) {
-        hasFailedSyncRef.current = false;
-        needsTrailingFetchRef.current = true;
+    return () => clearTimeout(timer);
+  }, [tasks, viewMode, isEditMode, taskArchiveDelay, delayMs, now]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (isDraggingRef.current) return;
+      if ((e.target as Element).closest?.(".context-menu-portal")) return;
+
+      if (
+        isEditMode &&
+        type === "routine" &&
+        sectionRef.current &&
+        !sectionRef.current.contains(e.target as Node)
+      ) {
+        setIsEditMode(false);
       }
-    });
-  }, [enqueueSync, runInsertTask, runTaskPatch, runDeleteTaskIds]);
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [isEditMode, type]);
 
   // Scope keyboard drag strictly to siblings under the same parent so expanded children are skipped cleanly
   const siblingKeyboardCoordinates: KeyboardCoordinateGetter = useCallback(
@@ -619,8 +328,9 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       const { active, collisionRect, droppableContainers, droppableRects } = context;
       if (!active || !collisionRect) return undefined;
 
+      const currentTasks = getCurrentTasks(type);
       const activeContainerId = active.data.current?.sortable?.containerId;
-      const activeTask = tasksRef.current.find((t) => t.id === active.id);
+      const activeTask = currentTasks.find((t) => t.id === active.id);
       const activeParentId = activeTask ? activeTask.parent_id ?? null : null;
 
       const siblingRects = droppableContainers
@@ -629,7 +339,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
           if (activeContainerId && container.data.current?.sortable?.containerId) {
             return container.data.current.sortable.containerId === activeContainerId;
           }
-          const containerTask = tasksRef.current.find((t) => t.id === container.id);
+          const containerTask = currentTasks.find((t) => t.id === container.id);
           return (containerTask ? containerTask.parent_id ?? null : null) === activeParentId;
         })
         .map((container) => ({
@@ -678,21 +388,22 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
         y: currentCoordinates.y + deltaY,
       };
     },
-    []
+    [type]
   );
 
   // Only match siblings sharing the same parent_id, using pointer Y against vertical spans so tall expanded parents work cleanly
   const siblingCollisionDetection: CollisionDetection = useCallback(
     ({ active, collisionRect, droppableRects, droppableContainers, pointerCoordinates }) => {
+      const currentTasks = getCurrentTasks(type);
       const activeContainerId = active.data.current?.sortable?.containerId;
-      const activeTask = tasksRef.current.find((t) => t.id === active.id);
+      const activeTask = currentTasks.find((t) => t.id === active.id);
       const activeParentId = activeTask ? activeTask.parent_id ?? null : null;
 
       const siblingContainers = droppableContainers.filter((container) => {
         if (activeContainerId && container.data.current?.sortable?.containerId) {
           return container.data.current.sortable.containerId === activeContainerId;
         }
-        const containerTask = tasksRef.current.find((t) => t.id === container.id);
+        const containerTask = currentTasks.find((t) => t.id === container.id);
         return (containerTask ? containerTask.parent_id ?? null : null) === activeParentId;
       });
 
@@ -732,7 +443,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       collisions.sort((a, b) => a.dist - b.dist || a.centerDist - b.centerDist);
       return collisions.map(({ id, data }) => ({ id, data }));
     },
-    []
+    [type]
   );
 
   const sensors = useSensors(
@@ -752,224 +463,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     })
   );
 
-  const isCollapsedMobile = type === "routine" ? mobileRoutineCollapsed : false;
-  const delayMs = taskArchiveDelay <= 0 ? 1000 : taskArchiveDelay * 60 * 1000;
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
-  const fetchTasks = useCallback(
-    async (isBackgroundSync = false) => {
-      if (isBackgroundSync && (isDraggingRef.current || pendingSyncCountRef.current > 0)) {
-        needsTrailingFetchRef.current = true;
-        return;
-      }
-      if (isBackgroundSync && Date.now() - lastMutateTime.current < 1500) {
-        return;
-      }
-
-      const seq = ++fetchSeqRef.current;
-      const queryStartedAt = Date.now();
-      lastFetchRef.current = queryStartedAt;
-
-      const uid = await resolveUserId();
-      if (seq !== fetchSeqRef.current) return;
-
-      let query = supabase
-        .from("tasks")
-        .select("*")
-        .eq("task_type", type)
-        .order("position", { ascending: true });
-
-      if (uid) {
-        query = query.eq("user_id", uid);
-      }
-
-      const { data, error } = await query;
-      if (seq !== fetchSeqRef.current) return;
-
-      if (error || !data) {
-        setIsLoading(false);
-        return;
-      }
-
-      if (
-        isBackgroundSync &&
-        (isDraggingRef.current ||
-          pendingSyncCountRef.current > 0 ||
-          lastMutateTime.current >= queryStartedAt)
-      ) {
-        needsTrailingFetchRef.current = true;
-        return;
-      }
-
-      const merged = mergeServerTasks(data as Task[]);
-      applyTasksUpdate((prev) =>
-        JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged
-      );
-      setIsLoading(false);
-    },
-    [type, resolveUserId, mergeServerTasks, applyTasksUpdate]
-  );
-
-  useEffect(() => {
-    fetchTasksRef.current = fetchTasks;
-  }, [fetchTasks]);
-
-  useEffect(() => {
-    const cached = localStorage.getItem(`chronoa_cache_tasks_${type}`);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached) as Task[];
-        tasksRef.current = parsed;
-        setTasks(parsed);
-        setIsLoading(false);
-      } catch (e) {}
-    }
-
-    // Warm up userIdRef immediately from local session so adding a task never waits on auth
-    resolveUserId();
-    fetchTasksRef.current(false);
-
-    const channelId = `rt_${type}_${Math.random().toString(36).substring(7)}`;
-    let timeoutId: NodeJS.Timeout;
-    let hasSubscribedOnce = false;
-
-    const channel = supabase
-      .channel(channelId)
-      .on("postgres_changes", { event: "*", schema: "public", table: "tasks" }, (payload) => {
-        const changedType =
-          (payload.new as { task_type?: string } | null)?.task_type ||
-          (payload.old as { task_type?: string } | null)?.task_type;
-        if (changedType && changedType !== type) return;
-
-        clearTimeout(timeoutId);
-        timeoutId = setTimeout(() => fetchTasksRef.current(true), 400);
-      })
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          if (hasSubscribedOnce) {
-            if (hasFailedSyncRef.current) flushPendingChanges();
-            else fetchTasksRef.current(true);
-          }
-          hasSubscribedOnce = true;
-        }
-      });
-
-    const handleRefetch = () => {
-      lastMutateTime.current = 0;
-      needsTrailingFetchRef.current = false;
-      fetchTasksRef.current(false);
-    };
-
-    const handleOnline = () => {
-      if (hasFailedSyncRef.current) {
-        flushPendingChanges();
-      } else {
-        fetchTasksRef.current(true);
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      if (hasFailedSyncRef.current) {
-        flushPendingChanges();
-      } else if (Date.now() - lastFetchRef.current > 2000) {
-        fetchTasksRef.current(true);
-      }
-    };
-
-    const {
-      data: { subscription: authSub },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_OUT") {
-        userIdRef.current = null;
-      } else if (session?.user?.id) {
-        userIdRef.current = session.user.id;
-      }
-    });
-
-    window.addEventListener("chronoa-tasks-refetch", handleRefetch);
-    window.addEventListener("online", handleOnline);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    return () => {
-      supabase.removeChannel(channel);
-      authSub.unsubscribe();
-      clearTimeout(timeoutId);
-      if (trailingFetchTimerRef.current) clearTimeout(trailingFetchTimerRef.current);
-      window.removeEventListener("chronoa-tasks-refetch", handleRefetch);
-      window.removeEventListener("online", handleOnline);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [type, resolveUserId, flushPendingChanges]);
-
-  // Only tick the 1s clock while there is at least one completed task waiting to vanish
-  const hasPendingAutoArchive = useMemo(() => {
-    if (viewMode !== "focus" || isEditMode || taskArchiveDelay < 0) return false;
-    const current = Date.now();
-    return tasks.some(
-      (t) =>
-        t.deleted_at === null &&
-        t.is_completed &&
-        t.completed_at &&
-        current - new Date(t.completed_at).getTime() < delayMs + 2000
-    );
-  }, [tasks, viewMode, isEditMode, taskArchiveDelay, delayMs]);
-
-  useEffect(() => {
-    if (!hasPendingAutoArchive) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [hasPendingAutoArchive]);
-
-  // Debounce cache serialization so collapse and typing animations never stall on mobile
-  useEffect(() => {
-    if (isLoading) return;
-    const timer = setTimeout(() => {
-      try {
-        localStorage.setItem(`chronoa_cache_tasks_${type}`, JSON.stringify(tasksRef.current));
-      } catch {}
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [tasks, isLoading, type]);
-
-  useEffect(() => {
-    const flushCache = () => {
-      if (isLoadingRef.current) return;
-      try {
-        localStorage.setItem(`chronoa_cache_tasks_${type}`, JSON.stringify(tasksRef.current));
-      } catch {}
-    };
-    window.addEventListener("pagehide", flushCache);
-    return () => {
-      window.removeEventListener("pagehide", flushCache);
-      flushCache();
-    };
-  }, [type]);
-
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if ((e.target as Element).closest?.(".context-menu-portal")) return;
-
-      if (
-        isEditMode &&
-        type === "routine" &&
-        sectionRef.current &&
-        !sectionRef.current.contains(e.target as Node)
-      ) {
-        setIsEditMode(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isEditMode, type]);
-
-  const onAddRef = useRef<(parentId: string | null, relativeToTask?: Task) => Promise<void>>(() =>
-    Promise.resolve()
-  );
+  const onAddRef = useRef<(parentId: string | null, relativeToTask?: Task) => void>(() => {});
 
   useEffect(() => {
     if (type !== "normal") return;
@@ -1066,7 +560,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
         if (moveCompletedToBottom && !isEditMode) {
           if (a.is_completed !== b.is_completed) return a.is_completed ? 1 : -1;
         }
-        return a.position - b.position;
+        return compareTasks(a, b);
       });
       nodes.forEach((n) => {
         if (n.children) sort(n.children);
@@ -1114,9 +608,13 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     [activeDragTask, tasks]
   );
 
-  const onUpdate = async (id: string, updates: Partial<Task>) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
+  const onUpdate = (id: string, updates: Partial<Task>) => {
+    if (hasTaskPendingDelete(type, id)) return;
+
+    const currentTasks = getCurrentTasks(type);
+    const targetTask = currentTasks.find((t) => t.id === id);
+    if (!targetTask) return;
+
     const isToggling = Object.prototype.hasOwnProperty.call(updates, "is_completed");
     const isDone = Boolean(updates.is_completed);
     const completionTime = isDone ? new Date().toISOString() : null;
@@ -1124,40 +622,43 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       ? { ...updates, completed_at: completionTime }
       : { ...updates };
 
-    const tasksToUpdate: { id: string; updates: Partial<Task> }[] = [];
+    const entries: TaskPatchEntry[] = [];
+    const seenUpdated = new Map<string, boolean>();
 
     if (isToggling) {
-      const addChildrenToUpdate = (parentId: string) => {
+      entries.push({ id, updates: nextUpdates });
+      seenUpdated.set(id, isDone);
+
+      const updateDescendants = (parentId: string) => {
         currentTasks
           .filter((t) => t.parent_id === parentId && t.deleted_at === null)
           .forEach((child) => {
-            if (isDone) {
-              if (!child.is_completed) {
-                tasksToUpdate.push({
-                  id: child.id,
-                  updates: { is_completed: true, completed_at: completionTime },
-                });
-              }
-              addChildrenToUpdate(child.id);
-            } else {
-              if (child.is_completed) {
-                tasksToUpdate.push({
-                  id: child.id,
-                  updates: { is_completed: false, completed_at: null },
-                });
-              }
-              addChildrenToUpdate(child.id);
+            if (isDone && !child.is_completed) {
+              entries.push({
+                id: child.id,
+                updates: { is_completed: true, completed_at: completionTime },
+              });
+              seenUpdated.set(child.id, true);
+            } else if (!isDone && child.is_completed) {
+              entries.push({
+                id: child.id,
+                updates: { is_completed: false, completed_at: null },
+              });
+              seenUpdated.set(child.id, false);
             }
+            updateDescendants(child.id);
           });
       };
-      addChildrenToUpdate(id);
+      updateDescendants(id);
 
       const checkParentStatus = (taskId: string, status: boolean) => {
         const currentTask = currentTasks.find((t) => t.id === taskId);
         if (!currentTask?.parent_id) return;
 
         const parentTask = currentTasks.find((t) => t.id === currentTask.parent_id);
-        const shouldKeepAlive = keepParentTaskAlive || parentTask?.keep_alive;
+        if (!parentTask) return;
+
+        const shouldKeepAlive = keepParentTaskAlive || parentTask.keep_alive;
 
         const siblings = currentTasks.filter(
           (t) =>
@@ -1166,90 +667,53 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
             t.deleted_at === null
         );
 
-        const allSiblingsChecked = siblings.every((s) => {
-          const pendingUpdate = tasksToUpdate.find((u) => u.id === s.id);
-          if (pendingUpdate && pendingUpdate.updates.is_completed !== undefined) {
-            return pendingUpdate.updates.is_completed;
-          }
-          return s.is_completed;
-        });
+        const allSiblingsChecked = siblings.every((s) =>
+          seenUpdated.has(s.id) ? Boolean(seenUpdated.get(s.id)) : s.is_completed
+        );
 
         if (status && allSiblingsChecked && !shouldKeepAlive) {
-          tasksToUpdate.push({
-            id: currentTask.parent_id,
-            updates: { is_completed: true, completed_at: completionTime },
-          });
-          checkParentStatus(currentTask.parent_id, true);
+          if (!parentTask.is_completed) {
+            entries.push({
+              id: parentTask.id,
+              updates: { is_completed: true, completed_at: completionTime },
+            });
+            seenUpdated.set(parentTask.id, true);
+          }
+          checkParentStatus(parentTask.id, true);
         } else if (!status) {
-          if (!tasksToUpdate.some((u) => u.id === currentTask.parent_id)) {
-            tasksToUpdate.push({
-              id: currentTask.parent_id,
+          if (parentTask.is_completed && !seenUpdated.has(parentTask.id)) {
+            entries.push({
+              id: parentTask.id,
               updates: { is_completed: false, completed_at: null },
             });
-            checkParentStatus(currentTask.parent_id, false);
+            seenUpdated.set(parentTask.id, false);
           }
+          checkParentStatus(parentTask.id, false);
         }
       };
 
       checkParentStatus(id, isDone);
+
+      if (isDone) {
+        setNow(Date.now());
+      }
+      queuePatchTasks(type, entries, true);
+      return;
     }
 
-    const bulkById = new Map(tasksToUpdate.map((u) => [u.id, u.updates]));
+    // Skip no-op patches (e.g. saving an unchanged title)
+    const filteredUpdates: Partial<Task> = {};
+    (Object.keys(nextUpdates) as (keyof Task)[]).forEach((k) => {
+      if (nextUpdates[k] !== targetTask[k]) {
+        (filteredUpdates as Record<string, unknown>)[k] = nextUpdates[k];
+      }
+    });
+    if (Object.keys(filteredUpdates).length === 0) return;
 
-    recordPatch(id, nextUpdates);
-    tasksToUpdate.forEach((bulk) => recordPatch(bulk.id, bulk.updates));
-
-    applyTasksUpdate((prev) =>
-      prev.map((t) => {
-        if (t.id === id) return { ...t, ...nextUpdates };
-        const bulk = bulkById.get(t.id);
-        return bulk ? { ...t, ...bulk } : t;
-      })
-    );
-
-    if (isToggling) {
-      const completedIds: string[] = [];
-      const uncompletedIds: string[] = [];
-
-      if (isDone) completedIds.push(id);
-      else uncompletedIds.push(id);
-
-      tasksToUpdate.forEach((bulk) => {
-        if (bulk.updates.is_completed) completedIds.push(bulk.id);
-        else uncompletedIds.push(bulk.id);
-      });
-
-      const extraUpdates: Partial<Task> = { ...updates };
-      delete extraUpdates.is_completed;
-      delete extraUpdates.completed_at;
-      const hasExtraUpdates = Object.keys(extraUpdates).length > 0;
-
-      enqueueSync(async () => {
-        if (completedIds.length > 0) {
-          await runBatchPatch(completedIds, {
-            is_completed: true,
-            completed_at: completionTime,
-          });
-        }
-        if (uncompletedIds.length > 0) {
-          await runBatchPatch(uncompletedIds, {
-            is_completed: false,
-            completed_at: null,
-          });
-        }
-        if (hasExtraUpdates) {
-          await runTaskPatch(id);
-        }
-      });
-    } else {
-      enqueueSync(async () => {
-        await runTaskPatch(id);
-      });
-    }
+    queuePatchTasks(type, [{ id, updates: filteredUpdates }], Object.prototype.hasOwnProperty.call(filteredUpdates, "title"));
   };
 
-  const onToggleCollapseAll = async (task: Task, collapsed: boolean) => {
-    markMutated();
+  const onToggleCollapseAll = (task: Task, collapsed: boolean) => {
     const idsToUpdate: string[] = [task.id];
 
     const collectNestedParents = (node: Task) => {
@@ -1264,14 +728,17 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     collectNestedParents(task);
 
     if (viewMode === "focus") {
-      const idSet = new Set(idsToUpdate);
-      idsToUpdate.forEach((id) => recordPatch(id, { is_collapsed: collapsed }));
-      applyTasksUpdate((prev) =>
-        prev.map((t) => (idSet.has(t.id) ? { ...t, is_collapsed: collapsed } : t))
-      );
-      enqueueSync(async () => {
-        await runBatchPatch(idsToUpdate, { is_collapsed: collapsed });
-      });
+      const currentById = new Map(getCurrentTasks(type).map((t) => [t.id, t]));
+      const entries: TaskPatchEntry[] = idsToUpdate
+        .filter((id) => {
+          const item = currentById.get(id);
+          return item && Boolean(item.is_collapsed) !== collapsed;
+        })
+        .map((id) => ({ id, updates: { is_collapsed: collapsed } }));
+
+      if (entries.length > 0) {
+        queuePatchTasks(type, entries, false);
+      }
     } else {
       const stored = localStorage.getItem("chronoa_archive_collapsed");
       const parsed = stored ? JSON.parse(stored) : {};
@@ -1283,47 +750,53 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     }
   };
 
-  const onAdd = async (parentId: string | null = null, relativeToTask?: Task) => {
-    markMutated();
-    const uid = userIdRef.current || (await resolveUserId());
-    if (!uid) return;
-
-    if (type === "routine" && mobileRoutineCollapsed) setMobileRoutineCollapsed(false);
-
-    const currentTasks = tasksRef.current;
+  const insertTaskWithUid = (uid: string, parentId: string | null, relativeToTask?: Task) => {
+    const currentTasks = getCurrentTasks(type);
     const currentRelative = relativeToTask
       ? currentTasks.find((t) => t.id === relativeToTask.id) || relativeToTask
       : undefined;
 
-    const ancestorsToUpdate: string[] = [];
+    const additionalPatches: TaskPatchEntry[] = [];
+
+    // Only patch ancestor fields that actually need changing to avoid wasted round trips on slow networks
     if (parentId) {
       let currentId: string | null = parentId;
       while (currentId) {
-        const p = currentTasks.find((t) => t.id === currentId);
-        if (p) {
-          ancestorsToUpdate.push(p.id);
-          currentId = p.parent_id;
-        } else {
-          break;
+        const ancestor = currentTasks.find((t) => t.id === currentId);
+        if (!ancestor) break;
+
+        const patch: Partial<Task> = {};
+        if (currentId === parentId && ancestor.is_collapsed) {
+          patch.is_collapsed = false;
         }
+        if (ancestor.is_completed) {
+          patch.is_completed = false;
+          patch.completed_at = null;
+        } else if (ancestor.completed_at !== null) {
+          patch.completed_at = null;
+        }
+        if (Object.keys(patch).length > 0) {
+          additionalPatches.push({ id: ancestor.id, updates: patch });
+        }
+
+        currentId = ancestor.parent_id;
       }
     }
 
     let newPosition = 0;
-    const shiftUpdates: { id: string; updates: { position: number } }[] = [];
 
     if (currentRelative) {
       newPosition = currentRelative.position + 1;
       const affectedSiblings = currentTasks
         .filter((t) => t.parent_id === parentId && t.position >= newPosition)
-        .sort((a, b) => a.position - b.position);
+        .sort(compareTasks);
 
       // Only shift the contiguous colliding tail instead of every sibling after the cursor
       let nextExpectedPos = newPosition;
       for (const sib of affectedSiblings) {
         if (sib.position > nextExpectedPos) break;
         const shiftedPos = nextExpectedPos + 1;
-        shiftUpdates.push({ id: sib.id, updates: { position: shiftedPos } });
+        additionalPatches.push({ id: sib.id, updates: { position: shiftedPos } });
         nextExpectedPos = shiftedPos;
       }
     } else {
@@ -1338,7 +811,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     }
 
     const newId = generateUUID();
-    const tempTask: Task = {
+    const newTask: Task = {
       id: newId,
       user_id: uid,
       title: "New Item",
@@ -1355,65 +828,40 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       children: [],
     };
 
-    pendingInsertsRef.current.set(newId, tempTask);
-    shiftUpdates.forEach((s) => recordPatch(s.id, s.updates));
-
-    const otherAncestors = ancestorsToUpdate.filter((id) => id !== parentId);
-    if (parentId) {
-      recordPatch(parentId, { is_collapsed: false, is_completed: false, completed_at: null });
-    }
-    otherAncestors.forEach((id) => {
-      recordPatch(id, { is_completed: false, completed_at: null });
-    });
-
-    const shiftById = new Map(shiftUpdates.map((s) => [s.id, s.updates]));
-
+    // Keep expansion, DOM insertion, and focus selection inside one synchronous tap gesture
     flushSync(() => {
-      applyTasksUpdate((prev) => {
-        const updatedList = prev.map((t) => {
-          const shift = shiftById.get(t.id);
-          let nextT = shift ? { ...t, ...shift } : t;
-
-          if (t.id === parentId) {
-            nextT = { ...nextT, is_collapsed: false, is_completed: false, completed_at: null };
-          } else if (otherAncestors.includes(t.id)) {
-            nextT = { ...nextT, is_completed: false, completed_at: null };
-          }
-          return nextT;
-        });
-        return [...updatedList, tempTask];
-      });
+      if (type === "routine" && mobileRoutineCollapsed) {
+        setMobileRoutineCollapsed(false);
+      }
+      queueInsertTask(type, newTask, additionalPatches);
       setNewTaskId(newId);
     });
+  };
 
-    enqueueSync(async () => {
-      await runInsertTask(newId);
-      if (shiftUpdates.length > 0) {
-        await runPositionUpdates(shiftUpdates);
-      }
-      if (parentId) {
-        await runBatchPatch([parentId], {
-          is_collapsed: false,
-          is_completed: false,
-          completed_at: null,
-        });
-      }
-      if (otherAncestors.length > 0) {
-        await runBatchPatch(otherAncestors, {
-          is_completed: false,
-          completed_at: null,
-        });
-      }
-    });
+  const onAdd = (parentId: string | null = null, relativeToTask?: Task) => {
+    const cachedUid = getCachedTaskUserId();
+    if (cachedUid) {
+      insertTaskWithUid(cachedUid, parentId, relativeToTask);
+      return;
+    }
+
+    if (isResolvingAddRef.current) return;
+    isResolvingAddRef.current = true;
+    void resolveTaskUserId()
+      .then((uid) => {
+        if (uid) insertTaskWithUid(uid, parentId, relativeToTask);
+      })
+      .finally(() => {
+        isResolvingAddRef.current = false;
+      });
   };
 
   useEffect(() => {
     onAddRef.current = onAdd;
   });
 
-  const onDelete = async (id: string, isPermanent: boolean = false) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
+  const onDelete = (id: string, isPermanent: boolean = false) => {
+    const currentTasks = getCurrentTasks(type);
     const taskToDelete = currentTasks.find((t) => t.id === id);
     const parentId = taskToDelete?.parent_id;
 
@@ -1429,7 +877,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     findChildren(id);
 
     const deleteIdSet = new Set(idsToDelete);
-    const tasksToUpdate: { id: string; updates: Partial<Task> }[] = [];
+    const parentEntries: TaskPatchEntry[] = [];
     const completionTime = new Date().toISOString();
 
     if (parentId) {
@@ -1451,7 +899,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
           remainingSiblings.every((s) => s.is_completed) &&
           !shouldKeepAlive
         ) {
-          tasksToUpdate.push({
+          parentEntries.push({
             id: currentParentId,
             updates: { is_completed: true, completed_at: completionTime },
           });
@@ -1463,69 +911,29 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       checkParentStatusAfterDelete(parentId);
     }
 
-    const parentIdsToComplete = tasksToUpdate.map((u) => u.id);
-    const parentUpdateById = new Map(tasksToUpdate.map((u) => [u.id, u.updates]));
-    parentIdsToComplete.forEach((pId) =>
-      recordPatch(pId, { is_completed: true, completed_at: completionTime })
-    );
-
     if (isPermanent) {
-      idsToDelete.forEach((delId) => pendingDeletesRef.current.add(delId));
-
-      applyTasksUpdate((prev) =>
-        prev
-          .filter((t) => !deleteIdSet.has(t.id))
-          .map((t) => {
-            const u = parentUpdateById.get(t.id);
-            return u ? { ...t, ...u } : t;
-          })
-      );
-
-      enqueueSync(async () => {
-        await runDeleteTaskIds(idsToDelete);
-        if (parentIdsToComplete.length > 0) {
-          await runBatchPatch(parentIdsToComplete, {
-            is_completed: true,
-            completed_at: completionTime,
-          });
-        }
-      });
-    } else {
-      const deletedTime = new Date().toISOString();
-      idsToDelete.forEach((delId) => recordPatch(delId, { deleted_at: deletedTime }));
-
-      applyTasksUpdate((prev) =>
-        prev.map((t) => {
-          if (deleteIdSet.has(t.id)) return { ...t, deleted_at: deletedTime };
-          const u = parentUpdateById.get(t.id);
-          return u ? { ...t, ...u } : t;
-        })
-      );
-
-      enqueueSync(async () => {
-        await runBatchPatch(idsToDelete, { deleted_at: deletedTime });
-        if (parentIdsToComplete.length > 0) {
-          await runBatchPatch(parentIdsToComplete, {
-            is_completed: true,
-            completed_at: completionTime,
-          });
-        }
-      });
+      queueDeleteTasks(type, idsToDelete, parentEntries);
+      return;
     }
+
+    // Leave already-trashed descendants untouched so their 5-day countdown doesn't reset
+    const deletedTime = new Date().toISOString();
+    const softDeleteEntries: TaskPatchEntry[] = currentTasks
+      .filter((t) => deleteIdSet.has(t.id) && t.deleted_at === null)
+      .map((t) => ({ id: t.id, updates: { deleted_at: deletedTime } }));
+
+    queuePatchTasks(type, [...softDeleteEntries, ...parentEntries], true);
   };
 
-  const onRestore = async (id: string, mode: "from_trash" | "from_archive") => {
-    markMutated();
-    const currentTasks = tasksRef.current;
-    const idsToUpdate = [id];
+  const onRestore = (id: string, mode: "from_trash" | "from_archive") => {
+    const currentTasks = getCurrentTasks(type);
+    const targetIds = new Set<string>([id]);
 
     const findChildren = (parentId: string) => {
       currentTasks
         .filter((t) => t.parent_id === parentId)
         .forEach((child) => {
-          if (!idsToUpdate.includes(child.id)) {
-            idsToUpdate.push(child.id);
-          }
+          targetIds.add(child.id);
           findChildren(child.id);
         });
     };
@@ -1535,111 +943,96 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     while (current && current.parent_id) {
       const parent = currentTasks.find((t) => t.id === current!.parent_id);
       if (parent) {
-        if (!idsToUpdate.includes(parent.id)) idsToUpdate.push(parent.id);
+        targetIds.add(parent.id);
         current = parent;
-      } else break;
+      } else {
+        break;
+      }
     }
 
-    const idSet = new Set(idsToUpdate);
-    const restorePatch: Partial<Task> =
-      mode === "from_trash"
-        ? { deleted_at: null }
-        : { is_completed: false, completed_at: null };
-
-    idsToUpdate.forEach((uId) => recordPatch(uId, restorePatch));
-    applyTasksUpdate((prev) =>
-      prev.map((t) => (idSet.has(t.id) ? { ...t, ...restorePatch } : t))
-    );
-
-    enqueueSync(async () => {
-      await runBatchPatch(idsToUpdate, restorePatch);
+    const entries: TaskPatchEntry[] = [];
+    targetIds.forEach((tId) => {
+      const t = currentTasks.find((x) => x.id === tId);
+      if (!t) return;
+      if (mode === "from_trash") {
+        if (t.deleted_at !== null) {
+          entries.push({ id: tId, updates: { deleted_at: null } });
+        }
+      } else if (t.is_completed || t.completed_at !== null) {
+        entries.push({ id: tId, updates: { is_completed: false, completed_at: null } });
+      }
     });
+
+    if (entries.length > 0) {
+      queuePatchTasks(type, entries, true);
+    }
   };
 
-  const onIndent = async (task: Task) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
-    const currentTask = currentTasks.find((t) => t.id === task.id) || task;
-
-    const visibleSiblings = currentTasks
+  const getVisibleSiblings = (currentTasks: Task[], parentId: string | null) => {
+    const currentTime = Date.now();
+    return currentTasks
       .filter(
         (t) =>
-          t.parent_id === currentTask.parent_id &&
+          t.parent_id === parentId &&
           t.deleted_at === null &&
           (!t.is_completed ||
             isEditMode ||
             taskArchiveDelay < 0 ||
-            (t.completed_at && Date.now() - new Date(t.completed_at).getTime() < delayMs))
+            (t.completed_at && currentTime - new Date(t.completed_at).getTime() < delayMs))
       )
       .sort((a, b) => {
         if (moveCompletedToBottom && !isEditMode) {
           if (a.is_completed !== b.is_completed) return a.is_completed ? 1 : -1;
         }
-        return a.position - b.position;
+        return compareTasks(a, b);
       });
-
-    const index = visibleSiblings.findIndex((t) => t.id === currentTask.id);
-
-    if (index > 0) {
-      const previousSibling = visibleSiblings[index - 1];
-      const newParentId = previousSibling.id;
-
-      const newSiblings = currentTasks.filter((t) => t.parent_id === newParentId);
-      const newPosition =
-        newSiblings.length > 0 ? Math.max(...newSiblings.map((t) => t.position)) + 1 : 0;
-
-      const ancestorsToUpdate: string[] = [];
-      if (!currentTask.is_completed) {
-        let currentId: string | null = newParentId;
-        while (currentId) {
-          const p = currentTasks.find((t) => t.id === currentId);
-          if (p) {
-            ancestorsToUpdate.push(p.id);
-            currentId = p.parent_id;
-          } else break;
-        }
-      }
-
-      const ancestorSet = new Set(ancestorsToUpdate);
-      recordPatch(currentTask.id, { parent_id: newParentId, position: newPosition });
-      ancestorsToUpdate.forEach((aId) =>
-        recordPatch(aId, { is_completed: false, completed_at: null, is_collapsed: false })
-      );
-
-      applyTasksUpdate((prev) =>
-        prev.map((t) => {
-          let updatedT = t;
-          if (t.id === currentTask.id) {
-            updatedT = { ...updatedT, parent_id: newParentId, position: newPosition };
-          }
-          if (ancestorSet.has(t.id)) {
-            updatedT = {
-              ...updatedT,
-              is_completed: false,
-              completed_at: null,
-              is_collapsed: false,
-            };
-          }
-          return updatedT;
-        })
-      );
-
-      enqueueSync(async () => {
-        await runTaskPatch(currentTask.id);
-        if (ancestorsToUpdate.length > 0) {
-          await runBatchPatch(ancestorsToUpdate, {
-            is_completed: false,
-            completed_at: null,
-            is_collapsed: false,
-          });
-        }
-      });
-    }
   };
 
-  const onUnindent = async (task: Task) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
+  const onIndent = (task: Task) => {
+    const currentTasks = getCurrentTasks(type);
+    const currentTask = currentTasks.find((t) => t.id === task.id) || task;
+
+    const visibleSiblings = getVisibleSiblings(currentTasks, currentTask.parent_id);
+    const index = visibleSiblings.findIndex((t) => t.id === currentTask.id);
+    if (index <= 0) return;
+
+    const previousSibling = visibleSiblings[index - 1];
+    const newParentId = previousSibling.id;
+
+    const newSiblings = currentTasks.filter((t) => t.parent_id === newParentId);
+    const newPosition =
+      newSiblings.length > 0 ? Math.max(...newSiblings.map((t) => t.position)) + 1 : 0;
+
+    const entries: TaskPatchEntry[] = [
+      { id: currentTask.id, updates: { parent_id: newParentId, position: newPosition } },
+    ];
+
+    let currentId: string | null = newParentId;
+    while (currentId) {
+      const ancestor = currentTasks.find((t) => t.id === currentId);
+      if (!ancestor) break;
+
+      const patch: Partial<Task> = {};
+      if (ancestor.is_collapsed) patch.is_collapsed = false;
+      if (!currentTask.is_completed) {
+        if (ancestor.is_completed) {
+          patch.is_completed = false;
+          patch.completed_at = null;
+        } else if (ancestor.completed_at !== null) {
+          patch.completed_at = null;
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        entries.push({ id: ancestor.id, updates: patch });
+      }
+      currentId = ancestor.parent_id;
+    }
+
+    queuePatchTasks(type, entries, true);
+  };
+
+  const onUnindent = (task: Task) => {
+    const currentTasks = getCurrentTasks(type);
     const currentTask = currentTasks.find((t) => t.id === task.id) || task;
     if (!currentTask.parent_id) return;
 
@@ -1649,201 +1042,92 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     const newParentId = parent.parent_id;
     const newPosition = parent.position + 1;
 
-    const shiftUpdates: { id: string; updates: { position: number } }[] = [];
+    const entries: TaskPatchEntry[] = [
+      { id: currentTask.id, updates: { parent_id: newParentId, position: newPosition } },
+    ];
+
     const affectedSiblings = currentTasks
       .filter((t) => t.parent_id === newParentId && t.position >= newPosition)
-      .sort((a, b) => a.position - b.position);
+      .sort(compareTasks);
 
     let nextExpectedPos = newPosition;
     for (const sib of affectedSiblings) {
       if (sib.position > nextExpectedPos) break;
       const shiftedPos = nextExpectedPos + 1;
-      shiftUpdates.push({ id: sib.id, updates: { position: shiftedPos } });
+      entries.push({ id: sib.id, updates: { position: shiftedPos } });
       nextExpectedPos = shiftedPos;
     }
 
-    const ancestorsToUpdate: string[] = [];
     if (!currentTask.is_completed && newParentId) {
       let currentId: string | null = newParentId;
       while (currentId) {
-        const p = currentTasks.find((t) => t.id === currentId);
-        if (p) {
-          ancestorsToUpdate.push(p.id);
-          currentId = p.parent_id;
-        } else break;
+        const ancestor = currentTasks.find((t) => t.id === currentId);
+        if (!ancestor) break;
+
+        const patch: Partial<Task> = {};
+        if (ancestor.is_collapsed) patch.is_collapsed = false;
+        if (ancestor.is_completed) {
+          patch.is_completed = false;
+          patch.completed_at = null;
+        } else if (ancestor.completed_at !== null) {
+          patch.completed_at = null;
+        }
+        if (Object.keys(patch).length > 0) {
+          entries.push({ id: ancestor.id, updates: patch });
+        }
+        currentId = ancestor.parent_id;
       }
     }
 
-    const shiftById = new Map(shiftUpdates.map((u) => [u.id, u.updates]));
-    const ancestorSet = new Set(ancestorsToUpdate);
+    queuePatchTasks(type, entries, true);
+  };
 
-    recordPatch(currentTask.id, { parent_id: newParentId, position: newPosition });
-    shiftUpdates.forEach((u) => recordPatch(u.id, u.updates));
-    ancestorsToUpdate.forEach((aId) =>
-      recordPatch(aId, { is_completed: false, completed_at: null, is_collapsed: false })
+  const reorderSiblings = (task: Task, direction: "up" | "down") => {
+    const currentTasks = getCurrentTasks(type);
+    const currentTask = currentTasks.find((t) => t.id === task.id) || task;
+    const visibleSiblings = getVisibleSiblings(currentTasks, currentTask.parent_id);
+    const visibleIndex = visibleSiblings.findIndex((t) => t.id === currentTask.id);
+
+    const targetIdx = direction === "up" ? visibleIndex - 1 : visibleIndex + 1;
+    if (visibleIndex === -1 || targetIdx < 0 || targetIdx >= visibleSiblings.length) return;
+
+    const swapTarget = visibleSiblings[targetIdx];
+    const rawSiblings = currentTasks
+      .filter((t) => t.parent_id === currentTask.parent_id)
+      .sort(compareTasks);
+
+    const rawTaskIndex = rawSiblings.findIndex((t) => t.id === currentTask.id);
+    if (rawTaskIndex === -1) return;
+
+    const newRawSiblings = [...rawSiblings];
+    const [removedTask] = newRawSiblings.splice(rawTaskIndex, 1);
+    const adjustedTargetIndex = newRawSiblings.findIndex((t) => t.id === swapTarget.id);
+    if (adjustedTargetIndex === -1) return;
+
+    newRawSiblings.splice(
+      direction === "up" ? adjustedTargetIndex : adjustedTargetIndex + 1,
+      0,
+      removedTask
     );
 
-    applyTasksUpdate((prev) =>
-      prev.map((t) => {
-        let updatedT = t;
-        if (t.id === currentTask.id) {
-          updatedT = { ...updatedT, parent_id: newParentId, position: newPosition };
-        } else {
-          const shift = shiftById.get(t.id);
-          if (shift) updatedT = { ...updatedT, ...shift };
-        }
-        if (ancestorSet.has(t.id)) {
-          updatedT = {
-            ...updatedT,
-            is_completed: false,
-            completed_at: null,
-            is_collapsed: false,
-          };
-        }
-        return updatedT;
-      })
-    );
-
-    enqueueSync(async () => {
-      await runTaskPatch(currentTask.id);
-      if (shiftUpdates.length > 0) {
-        await runPositionUpdates(shiftUpdates);
-      }
-      if (ancestorsToUpdate.length > 0) {
-        await runBatchPatch(ancestorsToUpdate, {
-          is_completed: false,
-          completed_at: null,
-          is_collapsed: false,
-        });
+    const entries: TaskPatchEntry[] = [];
+    newRawSiblings.forEach((t, i) => {
+      if (t.position !== i) {
+        entries.push({ id: t.id, updates: { position: i } });
       }
     });
-  };
 
-  const onMoveUp = async (task: Task) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
-    const currentTask = currentTasks.find((t) => t.id === task.id) || task;
-
-    const visibleSiblings = currentTasks
-      .filter(
-        (t) =>
-          t.parent_id === currentTask.parent_id &&
-          t.deleted_at === null &&
-          (!t.is_completed ||
-            isEditMode ||
-            taskArchiveDelay < 0 ||
-            (t.completed_at && Date.now() - new Date(t.completed_at).getTime() < delayMs))
-      )
-      .sort((a, b) => {
-        if (moveCompletedToBottom && !isEditMode) {
-          if (a.is_completed !== b.is_completed) return a.is_completed ? 1 : -1;
-        }
-        return a.position - b.position;
-      });
-
-    const visibleIndex = visibleSiblings.findIndex((t) => t.id === currentTask.id);
-
-    if (visibleIndex > 0) {
-      const swapTarget = visibleSiblings[visibleIndex - 1];
-      const rawSiblings = currentTasks
-        .filter((t) => t.parent_id === currentTask.parent_id)
-        .sort((a, b) => a.position - b.position);
-
-      const rawTaskIndex = rawSiblings.findIndex((t) => t.id === currentTask.id);
-      const newRawSiblings = [...rawSiblings];
-      const [removedTask] = newRawSiblings.splice(rawTaskIndex, 1);
-      const adjustedTargetIndex = newRawSiblings.findIndex((t) => t.id === swapTarget.id);
-      newRawSiblings.splice(adjustedTargetIndex, 0, removedTask);
-
-      const changedUpdates: { id: string; updates: { position: number } }[] = [];
-      newRawSiblings.forEach((t, i) => {
-        if (t.position !== i) {
-          changedUpdates.push({ id: t.id, updates: { position: i } });
-        }
-      });
-
-      if (changedUpdates.length === 0) return;
-
-      const updateById = new Map(changedUpdates.map((u) => [u.id, u.updates]));
-      changedUpdates.forEach((u) => recordPatch(u.id, u.updates));
-
-      applyTasksUpdate((prevTasks) =>
-        prevTasks.map((t) => {
-          const update = updateById.get(t.id);
-          return update ? { ...t, ...update } : t;
-        })
-      );
-
-      enqueueSync(async () => {
-        await runPositionUpdates(changedUpdates);
-      });
+    if (entries.length > 0) {
+      queuePatchTasks(type, entries, true);
     }
   };
 
-  const onMoveDown = async (task: Task) => {
-    markMutated();
-    const currentTasks = tasksRef.current;
-    const currentTask = currentTasks.find((t) => t.id === task.id) || task;
-
-    const visibleSiblings = currentTasks
-      .filter(
-        (t) =>
-          t.parent_id === currentTask.parent_id &&
-          t.deleted_at === null &&
-          (!t.is_completed ||
-            isEditMode ||
-            taskArchiveDelay < 0 ||
-            (t.completed_at && Date.now() - new Date(t.completed_at).getTime() < delayMs))
-      )
-      .sort((a, b) => {
-        if (moveCompletedToBottom && !isEditMode) {
-          if (a.is_completed !== b.is_completed) return a.is_completed ? 1 : -1;
-        }
-        return a.position - b.position;
-      });
-
-    const visibleIndex = visibleSiblings.findIndex((t) => t.id === currentTask.id);
-
-    if (visibleIndex > -1 && visibleIndex < visibleSiblings.length - 1) {
-      const swapTarget = visibleSiblings[visibleIndex + 1];
-      const rawSiblings = currentTasks
-        .filter((t) => t.parent_id === currentTask.parent_id)
-        .sort((a, b) => a.position - b.position);
-
-      const rawTaskIndex = rawSiblings.findIndex((t) => t.id === currentTask.id);
-      const newRawSiblings = [...rawSiblings];
-      const [removedTask] = newRawSiblings.splice(rawTaskIndex, 1);
-      const adjustedTargetIndex = newRawSiblings.findIndex((t) => t.id === swapTarget.id);
-      newRawSiblings.splice(adjustedTargetIndex + 1, 0, removedTask);
-
-      const changedUpdates: { id: string; updates: { position: number } }[] = [];
-      newRawSiblings.forEach((t, i) => {
-        if (t.position !== i) {
-          changedUpdates.push({ id: t.id, updates: { position: i } });
-        }
-      });
-
-      if (changedUpdates.length === 0) return;
-
-      const updateById = new Map(changedUpdates.map((u) => [u.id, u.updates]));
-      changedUpdates.forEach((u) => recordPatch(u.id, u.updates));
-
-      applyTasksUpdate((prevTasks) =>
-        prevTasks.map((t) => {
-          const update = updateById.get(t.id);
-          return update ? { ...t, ...update } : t;
-        })
-      );
-
-      enqueueSync(async () => {
-        await runPositionUpdates(changedUpdates);
-      });
-    }
-  };
+  const onMoveUp = (task: Task) => reorderSiblings(task, "up");
+  const onMoveDown = (task: Task) => reorderSiblings(task, "down");
 
   const handleDragStart = (event: DragStartEvent) => {
-    markMutated();
     isDraggingRef.current = true;
+    setTaskStoreDragging(type, true);
     setActiveTaskIdWithMenu(null);
 
     if (
@@ -1871,9 +1155,9 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     }
   };
 
-  const handleDragEnd = async (event: DragEndEvent) => {
-    markMutated();
+  const handleDragEnd = (event: DragEndEvent) => {
     isDraggingRef.current = false;
+    setTaskStoreDragging(type, false);
     setActiveDragId(null);
 
     if (typeof window !== "undefined") {
@@ -1883,14 +1167,14 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     const { active, over } = event;
     if (!over || active.id === over.id) return;
 
-    const currentTasks = tasksRef.current;
+    const currentTasks = getCurrentTasks(type);
     const activeTask = currentTasks.find((t) => t.id === active.id);
     const overTask = currentTasks.find((t) => t.id === over.id);
 
     if (activeTask && overTask && activeTask.parent_id === overTask.parent_id) {
       const siblings = currentTasks
         .filter((t) => t.parent_id === activeTask.parent_id)
-        .sort((a, b) => a.position - b.position);
+        .sort(compareTasks);
 
       const oldIndex = siblings.findIndex((t) => t.id === active.id);
       const newIndex = siblings.findIndex((t) => t.id === over.id);
@@ -1898,34 +1182,23 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return;
 
       const newSiblings = arrayMove(siblings, oldIndex, newIndex);
-      const changedUpdates: { id: string; updates: { position: number } }[] = [];
+      const entries: TaskPatchEntry[] = [];
 
       newSiblings.forEach((t, i) => {
         if (t.position !== i) {
-          changedUpdates.push({ id: t.id, updates: { position: i } });
+          entries.push({ id: t.id, updates: { position: i } });
         }
       });
 
-      if (changedUpdates.length === 0) return;
-
-      const positionUpdates = new Map(changedUpdates.map((u) => [u.id, u.updates.position]));
-      changedUpdates.forEach((u) => recordPatch(u.id, u.updates));
-
-      applyTasksUpdate((prev) =>
-        prev.map((t) => {
-          const nextPos = positionUpdates.get(t.id);
-          return nextPos !== undefined ? { ...t, position: nextPos } : t;
-        })
-      );
-
-      enqueueSync(async () => {
-        await runPositionUpdates(changedUpdates);
-      });
+      if (entries.length > 0) {
+        queuePatchTasks(type, entries, true);
+      }
     }
   };
 
   const handleDragCancel = () => {
     isDraggingRef.current = false;
+    setTaskStoreDragging(type, false);
     setActiveDragId(null);
     if (typeof window !== "undefined") {
       document.body.style.overflow = "";
@@ -1944,6 +1217,32 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       return "You're doing great!";
     }
     return "Clear Space";
+  };
+
+  const renderSyncIndicator = () => {
+    if (syncStatus === "idle") return null;
+
+    if (syncStatus === "syncing") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#b0ad9a] dark:text-[#7a7a7a] animate-fade-in">
+          <RefreshCw size={10} className="animate-spin text-[#c2956e] dark:text-[#d1a784]" />
+          Syncing
+        </span>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => flushTaskStore(type)}
+        className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#c2956e] dark:text-[#d1a784] hover:opacity-80 transition-opacity animate-fade-in cursor-pointer"
+        data-tooltip-id="task-tooltip"
+        data-tooltip-content="Changes are saved locally. Click to retry sync."
+      >
+        <CloudOff size={11} />
+        Saved locally · Retry
+      </button>
+    );
   };
 
   const renderContent = () => {
@@ -2044,9 +1343,9 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
       <div className="px-5 md:px-8 pt-6 md:pt-8 pb-4 md:pb-5 border-b border-[#f0ede8] dark:border-[#2a2a2a] shrink-0">
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-4 w-full">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <h2
-                className="text-[22px] md:text-[26px] text-[#3d3b33] dark:text-[#f0f0f0] leading-none font-medium font-serif tracking-tight cursor-pointer hover:opacity-80 transition-opacity"
+                className="text-[22px] md:text-[26px] text-[#3d3b33] dark:text-[#f0f0f0] leading-none font-medium font-serif tracking-tight cursor-pointer hover:opacity-80 transition-opacity truncate"
                 onClick={() =>
                   document
                     .getElementById("tasks-scroll-container")
@@ -2058,7 +1357,7 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
               {type === "routine" && (
                 <button
                   onClick={toggleMobileCollapse}
-                  className="md:hidden p-1.5 -ml-1 text-[#b0ad9a] dark:text-[#7a7a7a] active:bg-gray-100 dark:active:bg-[#333] rounded-lg transition-colors"
+                  className="md:hidden p-1.5 -ml-1 text-[#b0ad9a] dark:text-[#7a7a7a] active:bg-gray-100 dark:active:bg-[#333] rounded-lg transition-colors shrink-0"
                   data-tooltip-id="task-tooltip"
                   data-tooltip-content={isCollapsedMobile ? "Expand" : "Collapse"}
                 >
@@ -2123,17 +1422,24 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
             )}
           </div>
 
-          {viewMode === "focus" && type === "routine" && totalTasksCount > 0 && (
-            <div className="flex items-center gap-2 mt-0.5">
-              <div className="w-24 md:w-28 h-[3px] bg-[#ebe8e2] dark:bg-[#333] rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-[#7ca982] dark:bg-[#6a9a70] rounded-full transition-all duration-500"
-                  style={{ width: `${progressPercent}%` }}
-                />
-              </div>
-              <span className="text-[11px] text-[#b0ad9a] dark:text-[#7a7a7a] tracking-wide">
-                {progressPercent}%
-              </span>
+          {((viewMode === "focus" && type === "routine" && totalTasksCount > 0) || syncStatus !== "idle") && (
+            <div className="flex items-center justify-between gap-3 flex-wrap mt-0.5">
+              {viewMode === "focus" && type === "routine" && totalTasksCount > 0 ? (
+                <div className="flex items-center gap-2">
+                  <div className="w-24 md:w-28 h-[3px] bg-[#ebe8e2] dark:bg-[#333] rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#7ca982] dark:bg-[#6a9a70] rounded-full transition-all duration-500"
+                      style={{ width: `${progressPercent}%` }}
+                    />
+                  </div>
+                  <span className="text-[11px] text-[#b0ad9a] dark:text-[#7a7a7a] tracking-wide">
+                    {progressPercent}%
+                  </span>
+                </div>
+              ) : (
+                <span />
+              )}
+              {renderSyncIndicator()}
             </div>
           )}
         </div>

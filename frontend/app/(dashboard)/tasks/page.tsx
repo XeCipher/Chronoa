@@ -6,7 +6,7 @@ import TaskSection from "@/components/tasks/TaskSection";
 import TodayCalendarWidget from "@/components/calendar/TodayCalendarWidget";
 import { History, Trash2, ArrowLeft, Search, LayoutGrid, List, SortAsc, SortDesc, CheckSquare } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
-import { supabase } from "@/lib/supabase";
+import { clearNormalTaskHistory, emptyAllTaskTrash } from "@/lib/taskSync";
 import { Tooltip } from "react-tooltip";
 
 export default function TasksPage() {
@@ -19,15 +19,8 @@ export default function TasksPage() {
       title: "Empty Trash",
       message: "Are you sure you want to permanently delete all tasks in the trash? This cannot be undone.",
       isDestructive: true,
-      onConfirm: async () => {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        if (!user) return;
-        await supabase.from("tasks").delete().eq("user_id", user.id).not("deleted_at", "is", null);
-        localStorage.removeItem("chronoa_cache_tasks_routine");
-        localStorage.removeItem("chronoa_cache_tasks_normal");
-        window.dispatchEvent(new CustomEvent("chronoa-tasks-refetch"));
+      onConfirm: () => {
+        emptyAllTaskTrash();
       },
     });
   };
@@ -37,21 +30,9 @@ export default function TasksPage() {
       title: "Clear History",
       message: "Are you sure you want to permanently delete all archived normal tasks? Your daily routines will remain untouched.",
       isDestructive: true,
-      onConfirm: async () => {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        if (!user) return;
-        // Ensure 'routine' tasks are excluded to prevent permanent data loss
-        await supabase
-          .from("tasks")
-          .delete()
-          .eq("user_id", user.id)
-          .eq("is_completed", true)
-          .eq("task_type", "normal")
-          .is("deleted_at", null);
-        localStorage.removeItem("chronoa_cache_tasks_normal");
-        window.dispatchEvent(new CustomEvent("chronoa-tasks-refetch"));
+      onConfirm: () => {
+        // Routines stay excluded so history clears can never wipe daily habits
+        clearNormalTaskHistory();
       },
     });
   };

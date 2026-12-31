@@ -8,6 +8,11 @@ import SidebarNav from "@/components/ui/SidebarNav";
 import { useUiStore } from "@/store/uiStore";
 import { useTimerStore } from "@/store/timerStore";
 import { isValidHomeClockStyle } from "@/lib/clockStyles";
+import {
+  clearTaskStorageCaches,
+  resetAllTaskSyncStores,
+  USER_ID_CACHE_KEY,
+} from "@/lib/taskSync";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import GlobalTimeWidget from "@/components/ui/GlobalTimeWidget";
 import { AiChatPanel } from "@/components/ai/AiChatWidget";
@@ -21,6 +26,9 @@ const generateSyncId = () =>
 const cacheUserMetadata = (user: any) => {
   if (!user) return;
   try {
+    if (user.id) {
+      localStorage.setItem(USER_ID_CACHE_KEY, user.id);
+    }
     localStorage.setItem("chronoa_user_name", user.user_metadata?.full_name || "User");
     localStorage.setItem("chronoa_user_email", user.email || "");
     const avatarUrl = user.user_metadata?.avatar_url || user.user_metadata?.picture;
@@ -40,6 +48,8 @@ const clearUserCaches = () => {
     localStorage.removeItem("chronoa_cache_weather_city");
     localStorage.removeItem("chronoa_offline_queue");
   } catch (e) {}
+  clearTaskStorageCaches();
+  resetAllTaskSyncStores();
 };
 
 const applyProfileSettings = (rec: any) => {

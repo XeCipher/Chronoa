@@ -1,7 +1,7 @@
 // frontend/components/ui/RecursiveCheckbox.tsx
 "use client";
 
-import { useRef, useEffect, useState } from "react";
+import { useRef, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { Task } from "@/types/app.types";
@@ -61,9 +61,17 @@ type CaretDocument = Document & {
 
 const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
 const SINGLE_URL_REGEX = /^https?:\/\/[^\s]+$/i;
+const RENAME_DEBOUNCE_MS = 450;
 
 const escapeRegExp = (string: string) => {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+};
+
+const compareTasksStable = (a: Task, b: Task): number => {
+  if (a.position !== b.position) return a.position - b.position;
+  const createdDiff = (a.created_at || "").localeCompare(b.created_at || "");
+  if (createdDiff !== 0) return createdDiff;
+  return a.id.localeCompare(b.id);
 };
 
 const getDescendantCount = (n: Task): number => {
@@ -207,15 +215,21 @@ export default function RecursiveCheckbox({
   const router = useRouter();
   const textRef = useRef<HTMLSpanElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Caret preservation refs across tab / window switches
+  // Caret & draft preservation refs across tab switches, page navigation, and React 19 unmount cleanups
   const isActiveEditorRef = useRef(false);
   const lastCaretOffsetRef = useRef<number | null>(null);
   const blurredByWindowSwitchRef = useRef(false);
   const lastBlurTimeRef = useRef<number>(0);
-  const blurCollapseTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const blurCollapseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasEditedRef = useRef(false);
+  const isDirtyTitleRef = useRef(false);
+  const skipFlushOnUnmountRef = useRef(false);
+  const latestDraftTitleRef = useRef(task.title);
+  const latestTaskTitleRef = useRef(task.title);
+  const latestTaskIdRef = useRef(task.id);
+  const latestOnUpdateRef = useRef(onUpdate);
   const isInternalTextDragRef = useRef(false);
 
   // Track collapse hover instruction views so it stops appearing after the first 3 times
@@ -247,6 +261,50 @@ export default function RecursiveCheckbox({
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(() => {
     return getDescendantCount(task) > 5;
   });
+
+  latestTaskTitleRef.current = task.title;
+  latestTaskIdRef.current = task.id;
+  latestOnUpdateRef.current = onUpdate;
+
+  const commitDraftTitle = (rawText: string, preserveEmpty = false) => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+
+    const trimmed = rawText.trim();
+    if (preserveEmpty && !trimmed) {
+      return;
+    }
+
+    const finalTitle = trimmed || "New Item";
+    isDirtyTitleRef.current = false;
+    latestDraftTitleRef.current = finalTitle;
+
+    if (finalTitle !== latestTaskTitleRef.current) {
+      latestOnUpdateRef.current(latestTaskIdRef.current, { title: finalTitle });
+    }
+  };
+
+  const saveCurrentText = (options?: { preserveEmpty?: boolean }) => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+
+    const rawText = textRef.current
+      ? readEditableText(textRef.current)
+      : latestDraftTitleRef.current;
+
+    if (!isDirtyTitleRef.current && rawText.trim() === latestTaskTitleRef.current) {
+      return;
+    }
+
+    commitDraftTitle(rawText, options?.preserveEmpty);
+  };
+
+  const saveCurrentTextRef = useRef(saveCurrentText);
+  saveCurrentTextRef.current = saveCurrentText;
 
   useEffect(() => {
     setMounted(true);
@@ -283,13 +341,15 @@ export default function RecursiveCheckbox({
     if (
       document.activeElement !== textRef.current &&
       !isActiveEditorRef.current &&
-      !blurredByWindowSwitchRef.current
+      !blurredByWindowSwitchRef.current &&
+      !isDirtyTitleRef.current
     ) {
       setLocalTitle(task.title);
+      latestDraftTitleRef.current = task.title;
     }
   }, [task.title]);
 
-  // Preserve caret offset when switching browser tabs or OS windows mid-typing
+  // Preserve caret offset across window switches and flush unsaved edits on hide/unmount
   useEffect(() => {
     const syncCaret = () => {
       if (!isActiveEditorRef.current || !textRef.current) return;
@@ -299,6 +359,9 @@ export default function RecursiveCheckbox({
     };
 
     const handleWindowBlur = () => {
+      if (isDirtyTitleRef.current) {
+        saveCurrentTextRef.current({ preserveEmpty: true });
+      }
       if (!isActiveEditorRef.current) return;
       if (
         document.activeElement === textRef.current ||
@@ -317,6 +380,12 @@ export default function RecursiveCheckbox({
         handleWindowBlur();
       } else if (document.visibilityState === "visible") {
         handleWindowFocus();
+      }
+    };
+
+    const handlePageHide = () => {
+      if (isDirtyTitleRef.current) {
+        saveCurrentTextRef.current({ preserveEmpty: true });
       }
     };
 
@@ -349,6 +418,7 @@ export default function RecursiveCheckbox({
     document.addEventListener("selectionchange", syncCaret);
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("focus", handleWindowFocus);
+    window.addEventListener("pagehide", handlePageHide);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("pointerdown", handlePointerDownCapture, true);
 
@@ -356,10 +426,22 @@ export default function RecursiveCheckbox({
       document.removeEventListener("selectionchange", syncCaret);
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("pagehide", handlePageHide);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pointerdown", handlePointerDownCapture, true);
       if (blurCollapseTimeoutRef.current) clearTimeout(blurCollapseTimeoutRef.current);
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      // Flush using latestDraftTitleRef since React 19 clears DOM refs before cleanup runs
+      if (!skipFlushOnUnmountRef.current && isDirtyTitleRef.current) {
+        const trimmed = latestDraftTitleRef.current.trim();
+        if (trimmed && trimmed !== latestTaskTitleRef.current) {
+          latestOnUpdateRef.current(latestTaskIdRef.current, { title: trimmed });
+        }
+        isDirtyTitleRef.current = false;
+      }
     };
   }, []);
 
@@ -454,47 +536,41 @@ export default function RecursiveCheckbox({
     };
   }, [activeTaskIdWithMenu, task.id, setActiveTaskIdWithMenu]);
 
-  useEffect(() => {
+  // Run synchronously inside flushSync's tap gesture so iOS/Android open the keyboard immediately
+  useLayoutEffect(() => {
     if (newTaskId !== task.id) return;
 
-    const rafId = requestAnimationFrame(() => {
-      const el = textRef.current;
-      if (el) {
-        el.focus();
-        if (typeof window.getSelection !== "undefined" && typeof document.createRange !== "undefined") {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          const sel = window.getSelection();
-          if (sel) {
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
+    const el = textRef.current;
+    if (el) {
+      isActiveEditorRef.current = true;
+      setIsExpanded(true);
+      el.focus();
+      if (typeof window.getSelection !== "undefined" && typeof document.createRange !== "undefined") {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
         }
       }
+    }
+
+    const rafId = requestAnimationFrame(() => {
       setNewTaskId(null);
     });
-
     return () => cancelAnimationFrame(rafId);
   }, [newTaskId, task.id, setNewTaskId]);
 
-  const saveCurrentText = () => {
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    if (!textRef.current) return;
-
-    let newTitle = readEditableText(textRef.current);
-    if (!newTitle.trim()) {
-      newTitle = "New Item";
-    } else {
-      newTitle = newTitle.trim();
-    }
-
-    if (newTitle !== task.title) {
-      onUpdate(task.id, { title: newTitle });
-    }
-  };
-
   const handleInput = () => {
     hasEditedRef.current = true;
+    isDirtyTitleRef.current = true;
+
+    const currentText = textRef.current
+      ? readEditableText(textRef.current)
+      : latestDraftTitleRef.current;
+    latestDraftTitleRef.current = currentText;
+
     if (textRef.current && document.hasFocus() && document.activeElement === textRef.current) {
       const offset = getCaretOffset(textRef.current);
       if (offset !== null) lastCaretOffsetRef.current = offset;
@@ -502,11 +578,14 @@ export default function RecursiveCheckbox({
 
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-      const newTitle = textRef.current ? readEditableText(textRef.current) : "";
-      if (newTitle.trim() && newTitle.trim() !== task.title) {
-        onUpdate(task.id, { title: newTitle.trim() });
+      saveTimeoutRef.current = null;
+      const trimmed = latestDraftTitleRef.current.trim();
+      if (!trimmed) return;
+      isDirtyTitleRef.current = false;
+      if (trimmed !== latestTaskTitleRef.current) {
+        latestOnUpdateRef.current(latestTaskIdRef.current, { title: trimmed });
       }
-    }, 1000);
+    }, RENAME_DEBOUNCE_MS);
   };
 
   // Strip any stray HTML elements (like styled spans, fonts, or stale links) left inside the editable span
@@ -659,8 +738,10 @@ export default function RecursiveCheckbox({
   };
 
   const handleSendToFocus = (tab: "timer" | "stopwatch") => {
-    saveCurrentText();
-    const title = textRef.current ? readEditableText(textRef.current) : task.title;
+    if (isDirtyTitleRef.current) saveCurrentText();
+    const title = textRef.current
+      ? readEditableText(textRef.current).trim() || task.title
+      : latestDraftTitleRef.current.trim() || task.title;
 
     if (isSandbox) {
       window.dispatchEvent(new CustomEvent("sandbox-send-focus", { detail: { tab, title } }));
@@ -758,7 +839,7 @@ export default function RecursiveCheckbox({
       if (moveCompletedToBottom && !isEditMode) {
         if (a.is_completed !== b.is_completed) return a.is_completed ? 1 : -1;
       }
-      return a.position - b.position;
+      return compareTasksStable(a, b);
     });
 
   const visibleIndex = visibleSiblings.findIndex((t) => t.id === task.id);
@@ -775,6 +856,9 @@ export default function RecursiveCheckbox({
   const toggleMenu = (e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
+    if (isDirtyTitleRef.current || document.activeElement === textRef.current) {
+      saveCurrentText();
+    }
     if (isMenuOpen) {
       setActiveTaskIdWithMenu(null);
     } else {
@@ -963,14 +1047,15 @@ export default function RecursiveCheckbox({
                   icon={CalendarDays}
                   label="Add to Calendar"
                   onClick={() => {
+                    const currentTitle = latestDraftTitleRef.current.trim() || task.title;
                     if (isSandbox) {
                       window.dispatchEvent(
-                        new CustomEvent("sandbox-add-calendar", { detail: { title: task.title } })
+                        new CustomEvent("sandbox-add-calendar", { detail: { title: currentTitle } })
                       );
                     } else {
                       window.dispatchEvent(
                         new CustomEvent("chronoa-add-to-calendar", {
-                          detail: { title: task.title },
+                          detail: { title: currentTitle },
                         })
                       );
                     }
@@ -1130,7 +1215,15 @@ export default function RecursiveCheckbox({
                       icon={Trash2}
                       label="Delete"
                       destructive
-                      onClick={() => onDelete(task.id, false)}
+                      onClick={() => {
+                        skipFlushOnUnmountRef.current = true;
+                        isDirtyTitleRef.current = false;
+                        if (saveTimeoutRef.current) {
+                          clearTimeout(saveTimeoutRef.current);
+                          saveTimeoutRef.current = null;
+                        }
+                        onDelete(task.id, false);
+                      }}
                     />
                   </>
                 )}
@@ -1170,7 +1263,10 @@ export default function RecursiveCheckbox({
               icon={Trash2}
               label="Move to Trash"
               destructive
-              onClick={() => onDelete(task.id, false)}
+              onClick={() => {
+                skipFlushOnUnmountRef.current = true;
+                onDelete(task.id, false);
+              }}
             />
           </>
         )}
@@ -1187,7 +1283,10 @@ export default function RecursiveCheckbox({
               icon={Trash2}
               label="Delete Permanently"
               destructive
-              onClick={() => onDelete(task.id, true)}
+              onClick={() => {
+                skipFlushOnUnmountRef.current = true;
+                onDelete(task.id, true);
+              }}
             />
           </>
         )}
@@ -1228,7 +1327,12 @@ export default function RecursiveCheckbox({
         <button
           onClick={(e) => {
             e.stopPropagation();
-            if (viewMode === "focus") onUpdate(task.id, { is_completed: !task.is_completed });
+            if (viewMode !== "focus") return;
+            // Flush pending rename first on iOS where tapping a button may not blur before onClick
+            if (isDirtyTitleRef.current || document.activeElement === textRef.current) {
+              saveCurrentText();
+            }
+            onUpdate(task.id, { is_completed: !task.is_completed });
           }}
           onPointerDown={(e) => e.stopPropagation()}
           disabled={viewMode !== "focus"}
@@ -1384,11 +1488,12 @@ export default function RecursiveCheckbox({
               }}
               onDrop={handleDrop}
               onBlur={() => {
-                saveCurrentText();
-                lastBlurTimeRef.current = Date.now();
-
                 const windowDeactivated =
                   !document.hasFocus() || document.visibilityState === "hidden";
+
+                saveCurrentText({ preserveEmpty: windowDeactivated });
+                lastBlurTimeRef.current = Date.now();
+
                 if (windowDeactivated) {
                   blurredByWindowSwitchRef.current = true;
                   return;
@@ -1408,10 +1513,11 @@ export default function RecursiveCheckbox({
                   isActiveEditorRef.current = false;
                   lastCaretOffsetRef.current = null;
                   setIsExpanded(false);
-                  const latestTitle = textRef.current
-                    ? readEditableText(textRef.current).trim() || "New Item"
-                    : "New Item";
-                  setLocalTitle(latestTitle);
+                  if (textRef.current) {
+                    const latestTitle = readEditableText(textRef.current).trim() || "New Item";
+                    setLocalTitle(latestTitle);
+                    latestDraftTitleRef.current = latestTitle;
+                  }
                   if (hasEditedRef.current) {
                     hasEditedRef.current = false;
                     setRenderKey((k) => k + 1);
@@ -1419,6 +1525,8 @@ export default function RecursiveCheckbox({
                 }, 40);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
                 if (
                   hotkeysEnabled &&
                   e.shiftKey &&
@@ -1426,6 +1534,7 @@ export default function RecursiveCheckbox({
                   !disabledHotkeys?.includes("focus_up")
                 ) {
                   e.preventDefault();
+                  saveCurrentText();
                   const inputs = Array.from(
                     document.querySelectorAll(".task-input-field")
                   ) as HTMLElement[];
@@ -1440,6 +1549,7 @@ export default function RecursiveCheckbox({
                   !disabledHotkeys?.includes("focus_down")
                 ) {
                   e.preventDefault();
+                  saveCurrentText();
                   const focusNext = () => {
                     const inputs = Array.from(
                       document.querySelectorAll(".task-input-field")
@@ -1475,6 +1585,7 @@ export default function RecursiveCheckbox({
                   !disabledHotkeys?.includes("up")
                 ) {
                   e.preventDefault();
+                  saveCurrentText();
                   if (canMoveUp) onMoveUp(task);
                   return;
                 }
@@ -1485,6 +1596,7 @@ export default function RecursiveCheckbox({
                   !disabledHotkeys?.includes("down")
                 ) {
                   e.preventDefault();
+                  saveCurrentText();
                   if (canMoveDown) onMoveDown(task);
                   return;
                 }
@@ -1499,7 +1611,25 @@ export default function RecursiveCheckbox({
                   } else if (e.shiftKey) {
                     e.preventDefault();
                     hasEditedRef.current = true;
-                    document.execCommand("insertText", false, "\n");
+                    let inserted = false;
+                    try {
+                      inserted = document.execCommand("insertText", false, "\n");
+                    } catch {
+                      inserted = false;
+                    }
+                    if (!inserted && textRef.current) {
+                      const sel = window.getSelection();
+                      if (sel && sel.rangeCount > 0) {
+                        const range = sel.getRangeAt(0);
+                        range.deleteContents();
+                        const nl = document.createTextNode("\n");
+                        range.insertNode(nl);
+                        range.setStartAfter(nl);
+                        range.collapse(true);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                      }
+                    }
                     handleInput();
                   } else {
                     e.preventDefault();
@@ -1508,7 +1638,13 @@ export default function RecursiveCheckbox({
                 }
 
                 if (e.key === "Escape") {
-                  e.currentTarget.textContent = task.title;
+                  if (saveTimeoutRef.current) {
+                    clearTimeout(saveTimeoutRef.current);
+                    saveTimeoutRef.current = null;
+                  }
+                  isDirtyTitleRef.current = false;
+                  latestDraftTitleRef.current = latestTaskTitleRef.current;
+                  e.currentTarget.textContent = latestTaskTitleRef.current;
                   e.currentTarget.blur();
                 }
                 if (e.key === "Tab") {
@@ -1610,6 +1746,9 @@ export default function RecursiveCheckbox({
             <button
               onClick={(e) => {
                 e.stopPropagation();
+                if (isDirtyTitleRef.current || document.activeElement === textRef.current) {
+                  saveCurrentText();
+                }
                 onAdd(task.parent_id, task);
               }}
               onPointerDown={(e) => e.stopPropagation()}
