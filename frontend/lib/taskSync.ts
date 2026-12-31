@@ -37,6 +37,7 @@ interface RecentlyConfirmedEntry {
 }
 
 interface QueryErrorLike {
+  name?: string;
   code?: string;
   message?: string;
   details?: string;
@@ -206,7 +207,7 @@ async function runWithAbort<T>(
         name: e?.name,
         code: e?.code || (e?.name === "AbortError" ? "TIMEOUT" : "NETWORK_ERROR"),
         message: e?.message || "Network request failed",
-      } as QueryErrorLike,
+      },
     };
   } finally {
     clearTimeout(timer);
@@ -524,7 +525,6 @@ function clearConfirmedFields(
 
   const existing = store.pendingPatches.get(id);
   const next: Partial<Task> = existing ? { ...existing } : {};
-  let hasRemaining = false;
 
   const recent = store.recentlyConfirmed.get(id) || { fields: {}, times: {} };
 
@@ -544,8 +544,7 @@ function clearConfirmedFields(
     store.recentlyConfirmed.set(id, recent);
   }
 
-  hasRemaining = Object.keys(next).length > 0;
-  if (hasRemaining) {
+  if (Object.keys(next).length > 0) {
     store.pendingPatches.set(id, next);
   } else {
     store.pendingPatches.delete(id);
@@ -596,14 +595,15 @@ function mergeServerTasks(store: TaskStore, serverTasks: Task[], queryStartedAt:
     let task = rawTask;
     const recent = store.recentlyConfirmed.get(rawTask.id);
     if (recent && queryStartedAt > 0) {
-      let applied: Partial<Task> | null = null;
-      Object.keys(recent.times).forEach((k) => {
+      const applied: Partial<Task> = {};
+      let hasApplied = false;
+      for (const k of Object.keys(recent.times)) {
         if (recent.times[k] >= queryStartedAt) {
-          applied = applied || {};
           (applied as Record<string, unknown>)[k] = recent.fields[k as keyof Task];
+          hasApplied = true;
         }
-      });
-      if (applied) {
+      }
+      if (hasApplied) {
         task = { ...task, ...applied };
       }
     }
@@ -733,7 +733,7 @@ function scheduleTrailingFetch(store: TaskStore, delayMs = 1600) {
   if (store.trailingFetchTimer) clearTimeout(store.trailingFetchTimer);
   store.trailingFetchTimer = setTimeout(() => {
     store.trailingFetchTimer = null;
-    fetchTasksFromServer(store.type, true);
+    void fetchTasksFromServer(store.type, true);
   }, Math.max(200, delayMs));
 }
 
@@ -747,7 +747,7 @@ function scheduleRetry(store: TaskStore) {
 
   store.retryTimer = setTimeout(() => {
     store.retryTimer = null;
-    drainStore(store);
+    void drainStore(store);
   }, delay);
 }
 
@@ -773,7 +773,7 @@ function scheduleDrain(store: TaskStore, delayMs = 0) {
   }
 
   if (delayMs > 0) {
-    setTimeout(() => drainStore(store), delayMs);
+    setTimeout(() => void drainStore(store), delayMs);
   } else {
     void drainStore(store);
   }
@@ -815,8 +815,7 @@ async function runInsertBatch(
   uid: string,
   readyTasks: Task[]
 ): Promise<{ madeProgress: boolean; hadTransientError: boolean }> {
-  let madeProgress = false;
-  let hadTransientError = false;
+  const status = { madeProgress: false, hadTransientError: false };
 
   const prepared = readyTasks.map((base) => {
     const snap = snapshotTaskPatch(store, base.id);
@@ -834,7 +833,7 @@ async function runInsertBatch(
     } else {
       store.lastMutationOrConfirmAt = Date.now();
     }
-    madeProgress = true;
+    status.madeProgress = true;
   };
 
   const handleSingleInsertError = (
@@ -845,7 +844,7 @@ async function runInsertBatch(
       // Response may have dropped after Postgres committed; keep pendingPatches so newer edits still sync
       store.pendingInserts.delete(item.base.id);
       store.lastMutationOrConfirmAt = Date.now();
-      madeProgress = true;
+      status.madeProgress = true;
       return;
     }
 
@@ -864,13 +863,13 @@ async function runInsertBatch(
           persistCache(store, false);
           emit(store);
         }
-        madeProgress = true;
+        status.madeProgress = true;
         return;
       }
     }
 
     console.error("Failed to insert task:", error);
-    hadTransientError = true;
+    status.hadTransientError = true;
   };
 
   try {
@@ -882,7 +881,7 @@ async function runInsertBatch(
       );
       if (!error) handleInsertSuccess(item);
       else handleSingleInsertError(item, error);
-      return { madeProgress, hadTransientError };
+      return status;
     }
 
     const { error } = await runWithAbort(
@@ -896,7 +895,7 @@ async function runInsertBatch(
 
     if (!error) {
       prepared.forEach(handleInsertSuccess);
-      return { madeProgress, hadTransientError };
+      return status;
     }
 
     if (isTransientError(error)) {
@@ -917,7 +916,7 @@ async function runInsertBatch(
     prepared.forEach((item) => store.inFlightInsertIds.delete(item.base.id));
   }
 
-  return { madeProgress, hadTransientError };
+  return status;
 }
 
 async function runWithConcurrency<T>(
@@ -966,8 +965,7 @@ async function drainStore(store: TaskStore) {
       }
       hydratePendingForUser(store, uid);
 
-      let madeProgress = false;
-      let hadTransientError = false;
+      const cycle = { madeProgress: false, hadTransientError: false };
 
       // 1. Run bulk clears first so newly added/updated items created after the clear are untouched
       if (store.pendingBulkOps.size > 0) {
@@ -1003,15 +1001,15 @@ async function drainStore(store: TaskStore) {
             const now = Date.now();
             store.recentlyConfirmedBulkOps.set(kind, now);
             store.lastMutationOrConfirmAt = now;
-            madeProgress = true;
+            cycle.madeProgress = true;
           } else {
             console.error(`Failed bulk task op (${kind}):`, error);
-            hadTransientError = true;
+            cycle.hadTransientError = true;
             break;
           }
         }
 
-        if (hadTransientError) break;
+        if (cycle.hadTransientError) break;
       }
 
       // 2. Permanent deletes (skip any row whose insert is still in-flight or un-sent)
@@ -1020,7 +1018,7 @@ async function drainStore(store: TaskStore) {
           if (store.inFlightInsertIds.has(id)) return false;
           if (store.pendingInserts.has(id)) {
             cleanupDeletedMetadata(store, [id]);
-            madeProgress = true;
+            cycle.madeProgress = true;
             return false;
           }
           return true;
@@ -1042,15 +1040,15 @@ async function drainStore(store: TaskStore) {
           if (!error) {
             store.lastMutationOrConfirmAt = Date.now();
             cleanupDeletedMetadata(store, chunk);
-            madeProgress = true;
+            cycle.madeProgress = true;
           } else {
             console.error("Failed to delete tasks permanently:", error);
-            hadTransientError = true;
+            cycle.hadTransientError = true;
             break;
           }
         }
 
-        if (hadTransientError) break;
+        if (cycle.hadTransientError) break;
       }
 
       // 3. Inserts (parent-before-child; independent rows batch into a single request)
@@ -1058,7 +1056,7 @@ async function drainStore(store: TaskStore) {
         Array.from(store.pendingInserts.keys()).forEach((id) => {
           if (store.pendingDeletes.has(id) && !store.inFlightInsertIds.has(id)) {
             cleanupDeletedMetadata(store, [id]);
-            madeProgress = true;
+            cycle.madeProgress = true;
           }
         });
 
@@ -1071,9 +1069,9 @@ async function drainStore(store: TaskStore) {
 
         if (ready.length > 0) {
           const res = await runInsertBatch(store, uid, ready);
-          if (res.madeProgress) madeProgress = true;
+          if (res.madeProgress) cycle.madeProgress = true;
           if (res.hadTransientError) {
-            hadTransientError = true;
+            cycle.hadTransientError = true;
             break;
           }
         }
@@ -1124,7 +1122,7 @@ async function drainStore(store: TaskStore) {
 
             if (!error) {
               clearConfirmedFields(store, item.id, item.versions, group.payload);
-              madeProgress = true;
+              cycle.madeProgress = true;
               return;
             }
 
@@ -1142,13 +1140,13 @@ async function drainStore(store: TaskStore) {
                   }
                 }
                 store.needsTrailingFetch = true;
-                madeProgress = true;
+                cycle.madeProgress = true;
                 return;
               }
             }
 
             console.error("Failed to update task:", error);
-            hadTransientError = true;
+            cycle.hadTransientError = true;
             return;
           }
 
@@ -1168,13 +1166,13 @@ async function drainStore(store: TaskStore) {
             group.items.forEach((item) =>
               clearConfirmedFields(store, item.id, item.versions, group.payload)
             );
-            madeProgress = true;
+            cycle.madeProgress = true;
             return;
           }
 
           if (isTransientError(error)) {
             console.error("Failed to batch update tasks:", error);
-            hadTransientError = true;
+            cycle.hadTransientError = true;
             return;
           }
 
@@ -1192,21 +1190,21 @@ async function drainStore(store: TaskStore) {
             );
             if (!singleErr) {
               clearConfirmedFields(store, item.id, item.versions, group.payload);
-              madeProgress = true;
+              cycle.madeProgress = true;
             } else {
               console.error("Failed to update task:", singleErr);
-              hadTransientError = true;
+              cycle.hadTransientError = true;
             }
           }
         });
       }
 
-      if (hadTransientError) break;
+      if (cycle.hadTransientError) break;
       if (store.drainRequested) {
         store.drainRequested = false;
         continue;
       }
-      if (!madeProgress) break;
+      if (!cycle.madeProgress) break;
     }
   } finally {
     store.isDraining = false;
