@@ -554,6 +554,7 @@ export default function TimeGridCalendar({
       g.currentClientX = clientX;
       g.currentClientY = clientY;
 
+      let justStartedMoving = false;
       const dist = Math.hypot(clientX - g.startClientX, clientY - g.startClientY);
       if (!g.hasMoved) {
         if (g.pointerType === "touch" && (g.mode === "move" || g.mode === "move-allday")) {
@@ -569,6 +570,7 @@ export default function TimeGridCalendar({
         }
         if (dist < DRAG_THRESHOLD_PX) return;
         g.hasMoved = true;
+        justStartedMoving = true;
         setHoverSlot(null);
 
         if (g.mode === "resize-top" || g.mode === "resize-bottom") {
@@ -687,7 +689,7 @@ export default function TimeGridCalendar({
         prevAllDay !== g.overAllDay ||
         prevDayIdx !== g.targetDayIndex;
 
-      if (changed || !activeGesture) {
+      if (justStartedMoving || changed) {
         setActiveGesture({ ...g });
         if (g.isDraft && callbacksRef.current.onDraftGestureChange) {
           callbacksRef.current.onDraftGestureChange({
@@ -698,7 +700,6 @@ export default function TimeGridCalendar({
         }
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [clientToGridPoint, isPointerOverAllDay]
   );
 
@@ -1085,6 +1086,8 @@ export default function TimeGridCalendar({
       startedAt: Date.now(),
       grabOffsetMinutes: 0,
       durationMinutes: 60,
+      originalStart: startDate,
+      originalEnd: endDate,
       anchorDay: day,
       anchorMinutes: startMins,
       segmentIsStart: true,
