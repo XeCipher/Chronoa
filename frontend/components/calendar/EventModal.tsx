@@ -1,14 +1,32 @@
 // frontend/components/calendar/EventModal.tsx
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { startOfDay, endOfDay } from "date-fns";
-import { X, Calendar as CalendarIcon, AlignLeft, Palette, Trash2, CheckCircle2, Repeat, MapPin, Video } from "lucide-react";
+import { useState, useEffect, useRef, useMemo } from "react";
+import { addDays, format, isToday, startOfDay, endOfDay } from "date-fns";
+import {
+  X,
+  Calendar as CalendarIcon,
+  AlignLeft,
+  Palette,
+  Trash2,
+  CheckCircle2,
+  Repeat,
+  MapPin,
+  Video,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+} from "lucide-react";
 import { CalendarEvent } from "@/types/app.types";
 import { getAllDayDateRange } from "@/lib/calendarTime";
 import { useUiStore } from "@/store/uiStore";
 import { supabase } from "@/lib/supabase";
 import CustomDateTimePicker from "./CustomDateTimePicker";
+import TimeGridCalendar, {
+  DraftPreviewEvent,
+  formatTimeRange,
+  getTimedOverlaps,
+} from "./TimeGridCalendar";
 
 interface Props {
   isOpen: boolean;
@@ -19,7 +37,17 @@ interface Props {
   dragTimeRange?: { start: Date; end: Date } | null;
   defaultBaseDate?: Date | null;
   defaultTitle?: string;
+  showDayPreview?: boolean;
 }
+
+const PREVIEW_EVENT_COLORS: Record<string, string> = {
+  amber: "bg-[#c2956e]/20 dark:bg-[#c2956e]/20 text-[#9e7653] dark:text-[#d1a784] border-[#c2956e]/30",
+  blue: "bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800",
+  purple: "bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800",
+  rose: "bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800",
+  emerald: "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800",
+  sage: "bg-[#7ca982]/20 dark:bg-[#7ca982]/20 text-[#5a8060] dark:text-[#8cbd92] border-[#7ca982]/30",
+};
 
 const COLORS = [
   { id: "amber", label: "Amber", colorClass: "bg-[#c2956e]" },
@@ -122,6 +150,7 @@ export default function EventModal({
   dragTimeRange,
   defaultBaseDate,
   defaultTitle,
+  showDayPreview = false,
 }: Props) {
   const { showConfirmDialog } = useUiStore();
 
@@ -139,11 +168,23 @@ export default function EventModal({
   const [repeatSelect, setRepeatSelect] = useState("none");
   const [customDays, setCustomDays] = useState<number[]>([]);
 
+  // Desktop split-pane day preview state (Task -> Add to Calendar)
+  const [previewEvents, setPreviewEvents] = useState<CalendarEvent[]>([]);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [liveDraftGesture, setLiveDraftGesture] = useState<{
+    start: Date;
+    end: Date;
+    isAllDay: boolean;
+  } | null>(null);
+  const [previewScrollKey, setPreviewScrollKey] = useState(0);
+
   // Autocomplete Recommendations State
   const [recommendations, setRecommendations] = useState<any[]>([]);
   const [showRecommendations, setShowRecommendations] = useState(false);
   const titleContainerRef = useRef<HTMLDivElement>(null);
   const titleTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const isPreviewEnabled = Boolean(showDayPreview && !initialEvent && !isReadOnly);
 
   useEffect(() => {
     if (isOpen) {
@@ -151,6 +192,7 @@ export default function EventModal({
     } else {
       document.body.style.overflow = "";
       setShowRecommendations(false);
+      setLiveDraftGesture(null);
     }
     return () => {
       document.body.style.overflow = "";
@@ -173,6 +215,61 @@ export default function EventModal({
       titleTextareaRef.current.style.height = `${titleTextareaRef.current.scrollHeight}px`;
     }
   }, [title, isOpen]);
+
+  // Fetch existing events for the selected preview date so conflicts and open gaps stay accurate
+  const previewDayKey = format(startTime, "yyyy-MM-dd");
+  useEffect(() => {
+    if (!isOpen || !isPreviewEnabled) return;
+
+    let cancelled = false;
+
+    const loadDayEvents = async () => {
+      setIsPreviewLoading(true);
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user || cancelled) {
+        if (!cancelled) setIsPreviewLoading(false);
+        return;
+      }
+
+      const dayStart = startOfDay(new Date(`${previewDayKey}T00:00:00`));
+      const dayEnd = endOfDay(dayStart);
+      // Pad bounds so all-day events saved in other timezones still arrive for local normalization
+      const queryStart = new Date(dayStart.getTime() - 14 * 60 * 60 * 1000);
+      const queryEnd = new Date(dayEnd.getTime() + 14 * 60 * 60 * 1000);
+
+      const [sourcesRes, eventsRes] = await Promise.all([
+        supabase.from("calendar_sources").select("id, is_active").eq("user_id", user.id),
+        supabase
+          .from("calendar_events")
+          .select("*")
+          .eq("user_id", user.id)
+          .gte("end_time", queryStart.toISOString())
+          .lte("start_time", queryEnd.toISOString()),
+      ]);
+
+      if (cancelled) return;
+
+      const inactiveSourceIds = new Set(
+        ((sourcesRes.data || []) as { id: string; is_active?: boolean | null }[])
+          .filter((s) => s.is_active === false)
+          .map((s) => s.id)
+      );
+
+      const validEvents = ((eventsRes.data || []) as CalendarEvent[]).filter(
+        (ev) => !ev.source_id || !inactiveSourceIds.has(ev.source_id)
+      );
+
+      setPreviewEvents(validEvents);
+      setIsPreviewLoading(false);
+    };
+
+    loadDayEvents();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isPreviewEnabled, previewDayKey]);
 
   // Fetch intelligent recommendations based on past calendar events and completed tasks
   useEffect(() => {
@@ -392,6 +489,7 @@ export default function EventModal({
           setEndTime(end);
           setCustomDays([start.getDay()]);
         }
+        setPreviewScrollKey((k) => k + 1);
       }
     }
   }, [isOpen, initialEvent, dragTimeRange, defaultBaseDate, defaultTitle]);
@@ -437,6 +535,28 @@ export default function EventModal({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, initialEvent, title, description, location, meetingUrl, isAllDay, color, isReadOnly, onClose, showConfirmDialog, defaultTitle]);
+
+  // Live overlap detection reflects either the committed draft or active pointer drag/resize
+  const draftCheckStart = liveDraftGesture?.start ?? startTime;
+  const draftCheckEnd = liveDraftGesture?.end ?? endTime;
+  const draftCheckAllDay = liveDraftGesture?.isAllDay ?? isAllDay;
+
+  const conflictingEvents = useMemo(() => {
+    if (!isPreviewEnabled || draftCheckAllDay || draftCheckEnd <= draftCheckStart) return [];
+    return getTimedOverlaps(draftCheckStart, draftCheckEnd, previewEvents);
+  }, [isPreviewEnabled, draftCheckAllDay, draftCheckStart, draftCheckEnd, previewEvents]);
+
+  const draftPreviewEvent = useMemo<DraftPreviewEvent | null>(() => {
+    if (!isPreviewEnabled) return null;
+    return {
+      id: "__chronoa_draft__",
+      title: title.trim() || "New Event",
+      start_time: startTime.toISOString(),
+      end_time: endTime.toISOString(),
+      is_all_day: isAllDay,
+      color: color || "amber",
+    };
+  }, [isPreviewEnabled, title, startTime, endTime, isAllDay, color]);
 
   if (!isOpen) return null;
 
@@ -508,11 +628,13 @@ export default function EventModal({
       setEndTime(e);
     } else {
       const s = new Date(startTime);
-      s.setHours(new Date().getHours() + 1, 0, 0, 0);
+      const nextHour = Math.min(22, new Date().getHours() + 1);
+      s.setHours(nextHour, 0, 0, 0);
       const e = new Date(s);
       e.setHours(s.getHours() + 1, 0, 0, 0);
       setStartTime(s);
       setEndTime(e);
+      setPreviewScrollKey((k) => k + 1);
     }
   };
 
@@ -536,6 +658,7 @@ export default function EventModal({
       } else {
         setEndTime(new Date(newStart.getTime() + 60 * 60000));
       }
+      setPreviewScrollKey((k) => k + 1);
     }
   };
 
@@ -548,6 +671,35 @@ export default function EventModal({
     } else {
       setEndTime(newEnd);
     }
+  };
+
+  const handleDraftChangeFromPreview = (newStart: Date, newEnd: Date, newIsAllDay?: boolean) => {
+    setStartTime(newStart);
+    setEndTime(newEnd);
+    if (newIsAllDay !== undefined) {
+      setIsAllDay(newIsAllDay);
+    }
+  };
+
+  const shiftPreviewDay = (daysDelta: number) => {
+    const nextStart = addDays(startTime, daysDelta);
+    const nextEnd = addDays(endTime, daysDelta);
+    setStartTime(nextStart);
+    setEndTime(nextEnd);
+  };
+
+  const jumpPreviewToToday = () => {
+    const today = new Date();
+    const nextStart = new Date(startTime);
+    const nextEnd = new Date(endTime);
+    const dayDiff = Math.round(
+      (startOfDay(today).getTime() - startOfDay(startTime).getTime()) / (1000 * 60 * 60 * 24)
+    );
+    nextStart.setDate(nextStart.getDate() + dayDiff);
+    nextEnd.setDate(nextEnd.getDate() + dayDiff);
+    setStartTime(nextStart);
+    setEndTime(nextEnd);
+    setPreviewScrollKey((k) => k + 1);
   };
 
   const applyRecommendation = (rec: any) => {
@@ -578,6 +730,7 @@ export default function EventModal({
         const newEnd = new Date(newStart.getTime() + safeDiff);
         setStartTime(newStart);
         setEndTime(newEnd);
+        setPreviewScrollKey((k) => k + 1);
       }
     } else {
       setColor(rec.color && rec.color !== "none" ? rec.color : "amber");
@@ -670,239 +823,377 @@ export default function EventModal({
     }
   };
 
+  const firstConflict = conflictingEvents[0];
+  const isPreviewToday = isToday(startTime);
+
   return (
     <div className="fixed inset-0 z-[500] flex items-center justify-center px-4 bg-black/40 dark:bg-black/60 backdrop-blur-sm animate-fade-in">
-      <div className="bg-[#f7f5f0] dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[2.5rem] w-full max-w-xl shadow-2xl animate-fade-up flex flex-col max-h-[90vh]">
-        <header className="px-6 py-5 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1e1e1e] shrink-0 rounded-t-[2.5rem]">
-          <div className="flex flex-col gap-0.5">
-            <h3 className="text-xl font-serif text-[#3d3b33] dark:text-[#f0f0f0] font-medium">
-              {isReadOnly ? "View Event" : initialEvent ? "Edit Event" : "New Event"}
-            </h3>
-            {isReadOnly && sourceName && (
-              <div className="flex items-center gap-1.5 text-[10px] font-bold text-[#888] uppercase tracking-widest mt-1">
-                <CalendarIcon size={10} className="mb-[1px]" /> Read-only from {sourceName}
+      <div
+        className={`bg-[#f7f5f0] dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[2.5rem] w-full shadow-2xl animate-fade-up flex flex-col max-h-[90vh] overflow-hidden transition-[max-width] ${
+          isPreviewEnabled ? "max-w-xl lg:max-w-5xl lg:h-[82vh]" : "max-w-xl"
+        }`}
+      >
+        <div className="flex flex-1 min-h-0 flex-row w-full overflow-hidden">
+          {/* Desktop Left Day Preview Pane (only when scheduling from Tasks) */}
+          {isPreviewEnabled && (
+            <aside className="hidden lg:flex lg:w-[44%] xl:w-[42%] shrink-0 flex-col border-r border-[#e0ddd5] dark:border-[#2a2a2a] bg-white dark:bg-[#1a1a1a] min-h-0 overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0]/60 dark:bg-[#222]/50 shrink-0 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div
+                      className={`text-[10px] font-bold uppercase tracking-widest leading-none mb-1 ${
+                        isPreviewToday ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#b0ad9a] dark:text-[#7a7a7a]"
+                      }`}
+                    >
+                      {format(startTime, "EEEE")}
+                    </div>
+                    <div className="font-serif text-xl text-[#3d3b33] dark:text-[#f0f0f0] leading-none truncate">
+                      {format(startTime, "MMMM d, yyyy")}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center bg-white dark:bg-[#1a1a1a] rounded-full p-0.5 border border-[#e0ddd5] dark:border-[#333] shadow-sm shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => shiftPreviewDay(-1)}
+                      aria-label="Previous day"
+                      className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
+                    >
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={jumpPreviewToToday}
+                      className={`px-2 text-[9px] font-bold uppercase tracking-widest transition-colors ${
+                        isPreviewToday
+                          ? "text-[#c2956e] dark:text-[#d1a784]"
+                          : "text-[#3d3b33] dark:text-[#f0f0f0] hover:text-[#c2956e]"
+                      }`}
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shiftPreviewDay(1)}
+                      aria-label="Next day"
+                      className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
+                    >
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  {draftCheckAllDay ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#ebe8e2]/80 dark:bg-[#2a2a2a] text-[#888] dark:text-[#a0a0a0]">
+                      <CalendarIcon size={11} /> All-day event
+                    </span>
+                  ) : conflictingEvents.length > 0 && firstConflict ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100/90 dark:bg-amber-900/35 text-amber-800 dark:text-amber-200 border border-amber-300/70 dark:border-amber-700/60 max-w-full truncate">
+                      <AlertTriangle size={11} className="shrink-0" />
+                      <span className="truncate">
+                        Overlaps {firstConflict.title} (
+                        {formatTimeRange(new Date(firstConflict.start_time), new Date(firstConflict.end_time))})
+                        {conflictingEvents.length > 1 ? ` +${conflictingEvents.length - 1}` : ""}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#7ca982]/15 text-[#4e7354] dark:text-[#9ad0a2]">
+                      <CheckCircle2 size={11} /> No conflicts
+                    </span>
+                  )}
+
+                  {isPreviewLoading && (
+                    <span className="text-[9px] font-bold uppercase tracking-widest text-[#b0ad9a] animate-pulse shrink-0">
+                      Syncing...
+                    </span>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {!isReadOnly && initialEvent && onDelete && (
-              <button
-                onClick={handleDeleteWrapper}
-                className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-full transition-colors"
-              >
-                <Trash2 size={18} />
-              </button>
-            )}
-            <button
-              onClick={onClose}
-              className="p-2 text-gray-400 hover:text-[#3d3b33] dark:hover:text-white bg-gray-50 dark:bg-[#252525] hover:bg-gray-100 dark:hover:bg-[#333] rounded-full transition-colors"
-            >
-              <X size={18} />
-            </button>
-          </div>
-        </header>
 
-        <div className="p-6 md:p-8 overflow-y-auto no-scrollbar space-y-5 flex-1 min-h-0 w-full relative">
-          <div className="flex items-center justify-between gap-3 w-full relative" ref={titleContainerRef}>
-            <textarea
-              ref={titleTextareaRef}
-              autoFocus={!isReadOnly}
-              placeholder="Event Title"
-              value={title}
-              rows={1}
-              onChange={(e) => {
-                setTitle(e.target.value.replace(/\n/g, ""));
-                setShowRecommendations(true);
-              }}
-              onPaste={handleTitlePaste}
-              onFocus={() => setShowRecommendations(true)}
-              disabled={isReadOnly}
-              className={`flex-1 min-w-0 w-full text-2xl sm:text-3xl font-serif outline-none resize-none no-scrollbar placeholder:text-[#c4c0b8] dark:placeholder:text-[#555] transition-colors ${
-                isReadOnly ? "bg-transparent text-[#3d3b33] dark:text-white cursor-default" : "bg-transparent text-[#3d3b33] dark:text-white"
-              }`}
-              style={{ maxHeight: "150px" }}
-            />
-
-            {showRecommendations && recommendations.length > 0 && (
-              <div className="absolute top-full left-0 w-full mt-2 bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl shadow-xl z-[100] max-h-52 overflow-y-auto no-scrollbar animate-fade-in">
-                {recommendations.map((rec) => (
-                  <button
-                    key={`${rec._type}-${rec.id}`}
-                    type="button"
-                    onClick={() => applyRecommendation(rec)}
-                    className="w-full flex items-center justify-between gap-2 px-4 py-3 border-b border-[#e0ddd5] dark:border-[#333] last:border-b-0 hover:bg-[#f7f5f0] dark:hover:bg-[#1a1a1a] transition-colors text-left cursor-pointer"
-                  >
-                    <span className="text-sm font-semibold text-[#3d3b33] dark:text-[#f0f0f0] truncate">{rec.title}</span>
-                    {rec.meeting_url && <Video size={13} className="text-[#c2956e] dark:text-[#b0855f] shrink-0 opacity-80" />}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {meetingUrl && (
-              <button
-                onClick={() => window.open(meetingUrl, "_blank")}
-                className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2 bg-[#c2956e] text-white rounded-xl text-[11px] font-bold uppercase tracking-widest hover:bg-[#b0855f] transition-colors shadow-sm"
-              >
-                <Video size={14} /> Join
-              </button>
-            )}
-          </div>
-
-          <div className="space-y-4">
-            <div
-              className={`flex items-center justify-between p-4 bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl shadow-sm ${
-                !isReadOnly ? "cursor-pointer" : "opacity-80"
-              }`}
-              onClick={handleToggleAllDay}
-            >
-              <div className="flex items-center gap-3 text-[#3d3b33] dark:text-[#f0f0f0]">
-                <CalendarIcon size={18} className="text-[#888]" />
-                <span className="text-sm font-medium">All-day</span>
-              </div>
-              <button
-                disabled={isReadOnly}
-                className={`w-10 h-5 rounded-full transition-colors relative ${isAllDay ? "bg-[#c2956e]" : "bg-[#e0ddd5] dark:bg-[#444]"}`}
-              >
-                <div
-                  className={`w-4 h-4 bg-white rounded-full absolute top-0.5 transition-transform ${
-                    isAllDay ? "translate-x-5" : "translate-x-0.5 shadow-sm"
-                  }`}
+              <div className="flex-1 min-h-0 flex flex-col">
+                <TimeGridCalendar
+                  currentDate={startOfDay(startTime)}
+                  events={previewEvents}
+                  onEventClick={() => {}}
+                  eventColors={PREVIEW_EVENT_COLORS}
+                  daysCount={1}
+                  draftEvent={draftPreviewEvent}
+                  onDraftChange={handleDraftChangeFromPreview}
+                  onDraftGestureChange={setLiveDraftGesture}
+                  readonlyExisting
+                  hideHeader
+                  compact
+                  targetScrollTime={startTime.toISOString()}
+                  scrollBehavior="smooth"
+                  scrollTriggerKey={previewScrollKey}
                 />
-              </button>
-            </div>
+              </div>
 
-            <div className={`flex flex-col sm:flex-row gap-4 w-full relative ${isReadOnly ? "pointer-events-none opacity-80" : ""}`}>
-              <CustomDateTimePicker value={startTime} onChange={handleStartTimeChange} isAllDay={isAllDay} label="Starts" minDate={undefined} />
-              <div className="flex-1 flex flex-col relative">
-                <CustomDateTimePicker value={endTime} onChange={handleEndTimeChange} isAllDay={isAllDay} label="Ends" minDate={startTime} />
-                {isEndTimeInvalid && !isReadOnly && (
-                  <span className="absolute -bottom-4 left-1 text-[9px] text-red-500 font-bold uppercase tracking-widest animate-fade-in">
-                    Must be after start time
-                  </span>
+              <div className="px-4 py-2 border-t border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0]/40 dark:bg-[#1e1e1e] text-[10px] text-[#888] dark:text-[#7a7a7a] font-medium text-center shrink-0">
+                Drag block to move · Drag edges to resize · Click empty slot to place
+              </div>
+            </aside>
+          )}
+
+          {/* Right Form Pane (Existing modal flow) */}
+          <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+            <header
+              className={`px-6 py-5 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1e1e1e] shrink-0 ${
+                isPreviewEnabled ? "rounded-t-[2.5rem] lg:rounded-tl-none" : "rounded-t-[2.5rem]"
+              }`}
+            >
+              <div className="flex flex-col gap-0.5">
+                <h3 className="text-xl font-serif text-[#3d3b33] dark:text-[#f0f0f0] font-medium">
+                  {isReadOnly ? "View Event" : initialEvent ? "Edit Event" : "New Event"}
+                </h3>
+                {isReadOnly && sourceName && (
+                  <div className="flex items-center gap-1.5 text-[10px] font-bold text-[#888] uppercase tracking-widest mt-1">
+                    <CalendarIcon size={10} className="mb-[1px]" /> Read-only from {sourceName}
+                  </div>
                 )}
               </div>
-            </div>
-
-            <div className={`flex flex-col gap-1.5 relative w-full pt-1 ${isReadOnly ? "pointer-events-none opacity-80" : ""}`}>
-              <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] ml-1">Repeat</span>
-              <div className="relative">
-                <Repeat size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
-                <select
-                  value={repeatSelect}
-                  onChange={(e) => setRepeatSelect(e.target.value)}
-                  disabled={isReadOnly}
-                  className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors appearance-none shadow-sm disabled:opacity-100"
+              <div className="flex items-center gap-2 shrink-0">
+                {!isReadOnly && initialEvent && onDelete && (
+                  <button
+                    onClick={handleDeleteWrapper}
+                    className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-full transition-colors"
+                  >
+                    <Trash2 size={18} />
+                  </button>
+                )}
+                <button
+                  onClick={onClose}
+                  className="p-2 text-gray-400 hover:text-[#3d3b33] dark:hover:text-white bg-gray-50 dark:bg-[#252525] hover:bg-gray-100 dark:hover:bg-[#333] rounded-full transition-colors"
                 >
-                  {REPEAT_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                  <X size={18} />
+                </button>
+              </div>
+            </header>
+
+            <div className="p-6 md:p-8 overflow-y-auto no-scrollbar space-y-5 flex-1 min-h-0 w-full relative">
+              <div className="flex items-center justify-between gap-3 w-full relative" ref={titleContainerRef}>
+                <textarea
+                  ref={titleTextareaRef}
+                  autoFocus={!isReadOnly}
+                  placeholder="Event Title"
+                  value={title}
+                  rows={1}
+                  onChange={(e) => {
+                    setTitle(e.target.value.replace(/\n/g, ""));
+                    setShowRecommendations(true);
+                  }}
+                  onPaste={handleTitlePaste}
+                  onFocus={() => setShowRecommendations(true)}
+                  disabled={isReadOnly}
+                  className={`flex-1 min-w-0 w-full text-2xl sm:text-3xl font-serif outline-none resize-none no-scrollbar placeholder:text-[#c4c0b8] dark:placeholder:text-[#555] transition-colors ${
+                    isReadOnly ? "bg-transparent text-[#3d3b33] dark:text-white cursor-default" : "bg-transparent text-[#3d3b33] dark:text-white"
+                  }`}
+                  style={{ maxHeight: "150px" }}
+                />
+
+                {showRecommendations && recommendations.length > 0 && (
+                  <div className="absolute top-full left-0 w-full mt-2 bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl shadow-xl z-[100] max-h-52 overflow-y-auto no-scrollbar animate-fade-in">
+                    {recommendations.map((rec) => (
+                      <button
+                        key={`${rec._type}-${rec.id}`}
+                        type="button"
+                        onClick={() => applyRecommendation(rec)}
+                        className="w-full flex items-center justify-between gap-2 px-4 py-3 border-b border-[#e0ddd5] dark:border-[#333] last:border-b-0 hover:bg-[#f7f5f0] dark:hover:bg-[#1a1a1a] transition-colors text-left cursor-pointer"
+                      >
+                        <span className="text-sm font-semibold text-[#3d3b33] dark:text-[#f0f0f0] truncate">{rec.title}</span>
+                        {rec.meeting_url && <Video size={13} className="text-[#c2956e] dark:text-[#b0855f] shrink-0 opacity-80" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {meetingUrl && (
+                  <button
+                    onClick={() => window.open(meetingUrl, "_blank")}
+                    className="shrink-0 flex items-center justify-center gap-1.5 px-4 py-2 bg-[#c2956e] text-white rounded-xl text-[11px] font-bold uppercase tracking-widest hover:bg-[#b0855f] transition-colors shadow-sm"
+                  >
+                    <Video size={14} /> Join
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-4">
+                <div
+                  className={`flex items-center justify-between p-4 bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl shadow-sm ${
+                    !isReadOnly ? "cursor-pointer" : "opacity-80"
+                  }`}
+                  onClick={handleToggleAllDay}
+                >
+                  <div className="flex items-center gap-3 text-[#3d3b33] dark:text-[#f0f0f0]">
+                    <CalendarIcon size={18} className="text-[#888]" />
+                    <span className="text-sm font-medium">All-day</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isReadOnly}
+                    className={`w-10 h-5 rounded-full transition-colors relative ${isAllDay ? "bg-[#c2956e]" : "bg-[#e0ddd5] dark:bg-[#444]"}`}
+                  >
+                    <div
+                      className={`w-4 h-4 bg-white rounded-full absolute top-0.5 transition-transform ${
+                        isAllDay ? "translate-x-5" : "translate-x-0.5 shadow-sm"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className={`flex flex-col sm:flex-row gap-4 w-full relative ${isReadOnly ? "pointer-events-none opacity-80" : ""}`}>
+                  <CustomDateTimePicker
+                    value={startTime}
+                    onChange={handleStartTimeChange}
+                    isAllDay={isAllDay}
+                    label="Starts"
+                    minDate={undefined}
+                    align={isPreviewEnabled ? "left" : "right"}
+                  />
+                  <div className="flex-1 flex flex-col relative">
+                    <CustomDateTimePicker
+                      value={endTime}
+                      onChange={handleEndTimeChange}
+                      isAllDay={isAllDay}
+                      label="Ends"
+                      minDate={startTime}
+                      align="right"
+                    />
+                    {isEndTimeInvalid && !isReadOnly && (
+                      <span className="absolute -bottom-4 left-1 text-[9px] text-red-500 font-bold uppercase tracking-widest animate-fade-in">
+                        Must be after start time
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className={`flex flex-col gap-1.5 relative w-full pt-1 ${isReadOnly ? "pointer-events-none opacity-80" : ""}`}>
+                  <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] ml-1">Repeat</span>
+                  <div className="relative">
+                    <Repeat size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
+                    <select
+                      value={repeatSelect}
+                      onChange={(e) => setRepeatSelect(e.target.value)}
+                      disabled={isReadOnly}
+                      className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors appearance-none shadow-sm disabled:opacity-100"
+                    >
+                      {REPEAT_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {repeatSelect === "custom" && (
+                  <div
+                    className={`flex justify-between items-center bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl p-2 shadow-sm animate-fade-in ${
+                      isReadOnly ? "opacity-80" : ""
+                    }`}
+                  >
+                    {DAYS_OF_WEEK.map((day) => (
+                      <button
+                        key={day.id}
+                        disabled={isReadOnly}
+                        onClick={() => toggleCustomDay(day.id)}
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center text-xs font-bold transition-all ${
+                          customDays.includes(day.id)
+                            ? "bg-[#c2956e] text-white shadow-md"
+                            : "text-[#888] hover:bg-[#f0ede8] dark:hover:bg-[#333]"
+                        }`}
+                      >
+                        {day.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${isReadOnly ? "opacity-90" : ""}`}>
+                  <div className="relative w-full">
+                    <MapPin size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
+                    <input
+                      type="text"
+                      placeholder="Location..."
+                      value={location}
+                      onChange={(e) => setLocation(e.target.value)}
+                      disabled={isReadOnly}
+                      className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors shadow-sm disabled:opacity-100"
+                    />
+                  </div>
+                  <div className="relative w-full">
+                    <Video size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
+                    <input
+                      type="url"
+                      placeholder="Meeting URL..."
+                      value={meetingUrl}
+                      onChange={(e) => setMeetingUrl(e.target.value)}
+                      disabled={isReadOnly}
+                      className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors shadow-sm disabled:opacity-100"
+                    />
+                  </div>
+                </div>
+
+                <div className={`relative w-full ${isReadOnly ? "opacity-90" : ""}`}>
+                  <AlignLeft size={16} className="absolute left-3.5 top-3.5 text-[#b0ad9a]" />
+                  <textarea
+                    placeholder="Description or notes..."
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    disabled={isReadOnly}
+                    className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 min-h-[90px] text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors resize-none shadow-sm disabled:opacity-100"
+                  />
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 pt-1 w-full">
+                  <div className="flex items-center gap-2">
+                    <Palette size={16} className="text-[#b0ad9a] ml-1 shrink-0" />
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] sm:hidden">Color</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {COLORS.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => handleColorChange(c.id)}
+                        className={`w-8 h-8 rounded-full flex items-center justify-center transition-transform ${c.colorClass} ${
+                          color === c.id
+                            ? "ring-2 ring-offset-2 ring-[#c2956e] dark:ring-offset-[#1a1a1a] scale-110"
+                            : "opacity-80 hover:opacity-100 hover:scale-110"
+                        }`}
+                      >
+                        {color === c.id && <CheckCircle2 size={16} className="text-white drop-shadow-md" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
 
-            {repeatSelect === "custom" && (
-              <div
-                className={`flex justify-between items-center bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl p-2 shadow-sm animate-fade-in ${
-                  isReadOnly ? "opacity-80" : ""
+            {!isReadOnly && (
+              <footer
+                className={`px-6 py-5 border-t border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-end gap-3 bg-white dark:bg-[#1e1e1e] shrink-0 ${
+                  isPreviewEnabled ? "rounded-b-[2.5rem] lg:rounded-bl-none" : "rounded-b-[2.5rem]"
                 }`}
               >
-                {DAYS_OF_WEEK.map((day) => (
-                  <button
-                    key={day.id}
-                    disabled={isReadOnly}
-                    onClick={() => toggleCustomDay(day.id)}
-                    className={`w-10 h-10 rounded-xl flex items-center justify-center text-xs font-bold transition-all ${
-                      customDays.includes(day.id)
-                        ? "bg-[#c2956e] text-white shadow-md"
-                        : "text-[#888] hover:bg-[#f0ede8] dark:hover:bg-[#333]"
-                    }`}
-                  >
-                    {day.label}
-                  </button>
-                ))}
-              </div>
+                <button
+                  onClick={onClose}
+                  className="px-5 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-[#888] hover:bg-gray-50 dark:hover:bg-[#2a2a2a] hover:text-[#3d3b33] dark:hover:text-white transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSaveWrapper}
+                  disabled={!title.trim() || isEndTimeInvalid}
+                  className="px-6 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-white bg-[#c2956e] hover:bg-[#b0855f] disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-colors"
+                >
+                  Save Event
+                </button>
+              </footer>
             )}
-
-            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 ${isReadOnly ? "opacity-90" : ""}`}>
-              <div className="relative w-full">
-                <MapPin size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
-                <input
-                  type="text"
-                  placeholder="Location..."
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  disabled={isReadOnly}
-                  className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors shadow-sm disabled:opacity-100"
-                />
-              </div>
-              <div className="relative w-full">
-                <Video size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#b0ad9a]" />
-                <input
-                  type="url"
-                  placeholder="Meeting URL..."
-                  value={meetingUrl}
-                  onChange={(e) => setMeetingUrl(e.target.value)}
-                  disabled={isReadOnly}
-                  className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors shadow-sm disabled:opacity-100"
-                />
-              </div>
-            </div>
-
-            <div className={`relative w-full ${isReadOnly ? "opacity-90" : ""}`}>
-              <AlignLeft size={16} className="absolute left-3.5 top-3.5 text-[#b0ad9a]" />
-              <textarea
-                placeholder="Description or notes..."
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                disabled={isReadOnly}
-                className="w-full bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl pl-10 pr-4 py-3 min-h-[90px] text-sm outline-none focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors resize-none shadow-sm disabled:opacity-100"
-              />
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3 pt-1 w-full">
-              <div className="flex items-center gap-2">
-                <Palette size={16} className="text-[#b0ad9a] ml-1 shrink-0" />
-                <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] sm:hidden">Color</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {COLORS.map((c) => (
-                  <button
-                    key={c.id}
-                    onClick={() => handleColorChange(c.id)}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-transform ${c.colorClass} ${
-                      color === c.id
-                        ? "ring-2 ring-offset-2 ring-[#c2956e] dark:ring-offset-[#1a1a1a] scale-110"
-                        : "opacity-80 hover:opacity-100 hover:scale-110"
-                    }`}
-                  >
-                    {color === c.id && <CheckCircle2 size={16} className="text-white drop-shadow-md" />}
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
         </div>
-
-        {!isReadOnly && (
-          <footer className="px-6 py-5 border-t border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-end gap-3 bg-white dark:bg-[#1e1e1e] shrink-0 rounded-b-[2.5rem]">
-            <button
-              onClick={onClose}
-              className="px-5 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-[#888] hover:bg-gray-50 dark:hover:bg-[#2a2a2a] hover:text-[#3d3b33] dark:hover:text-white transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={handleSaveWrapper}
-              disabled={!title.trim() || isEndTimeInvalid}
-              className="px-6 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-white bg-[#c2956e] hover:bg-[#b0855f] disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-colors"
-            >
-              Save Event
-            </button>
-          </footer>
-        )}
       </div>
     </div>
   );

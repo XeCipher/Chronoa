@@ -21,6 +21,7 @@ interface Props {
   isAllDay: boolean;
   label: string;
   minDate?: Date;
+  align?: "left" | "right";
 }
 
 // Apple-style native feeling wheel picker component
@@ -82,7 +83,14 @@ function WheelPicker({
   );
 }
 
-export default function CustomDateTimePicker({ value, onChange, isAllDay, label, minDate }: Props) {
+export default function CustomDateTimePicker({
+  value,
+  onChange,
+  isAllDay,
+  label,
+  minDate,
+  align = "right",
+}: Props) {
   const [isOpen, setIsOpen] = useState(false);
   const [monthCursor, setMonthCursor] = useState(new Date(value));
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -137,20 +145,28 @@ export default function CustomDateTimePicker({ value, onChange, isAllDay, label,
     onChange(newDate);
   };
 
+  const popoverAlignClass =
+    align === "left" ? "left-0" : "left-0 sm:left-auto sm:right-0";
+
   return (
     <div className="relative flex-1 flex flex-col gap-1.5" ref={popoverRef}>
       <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] ml-1">{label}</span>
 
       <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
         className="w-full flex items-center bg-white dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl px-4 py-3 text-sm focus:border-[#c2956e] dark:focus:border-[#b0855f] text-[#3d3b33] dark:text-white transition-colors shadow-sm"
       >
         <CalIcon size={16} className="text-[#b0ad9a] mr-2 shrink-0" />
-        <span className="font-medium">{format(value, isAllDay ? "MMM d, yyyy" : "MMM d, yyyy • h:mm a")}</span>
+        <span className="font-medium truncate">
+          {format(value, isAllDay ? "MMM d, yyyy" : "MMM d, yyyy • h:mm a")}
+        </span>
       </button>
 
       {isOpen && (
-        <div className="absolute top-[calc(100%+8px)] left-0 md:left-auto md:right-0 w-[280px] bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[1.5rem] shadow-2xl z-50 p-5 animate-fade-up">
+        <div
+          className={`absolute top-[calc(100%+8px)] ${popoverAlignClass} w-[280px] bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[1.5rem] shadow-2xl z-50 p-5 animate-fade-up`}
+        >
           {!isAllDay && (
             <div className="flex items-center justify-center border-b border-[#e0ddd5] dark:border-[#333] pb-4 mb-4 gap-2">
               <div className="flex items-center justify-center gap-1 bg-[#f7f5f0] dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#333] rounded-2xl p-1.5 shadow-inner relative overflow-hidden h-[96px] w-full">
@@ -183,6 +199,7 @@ export default function CustomDateTimePicker({ value, onChange, isAllDay, label,
 
           <div className="flex justify-between items-center mb-4">
             <button
+              type="button"
               onClick={() => setMonthCursor(subMonths(monthCursor, 1))}
               className="p-1.5 text-[#888] bg-[#f7f5f0] dark:bg-[#252525] rounded-lg hover:text-[#c2956e] transition-colors"
             >
@@ -192,6 +209,7 @@ export default function CustomDateTimePicker({ value, onChange, isAllDay, label,
               {format(monthCursor, "MMMM yyyy")}
             </span>
             <button
+              type="button"
               onClick={() => setMonthCursor(addMonths(monthCursor, 1))}
               className="p-1.5 text-[#888] bg-[#f7f5f0] dark:bg-[#252525] rounded-lg hover:text-[#c2956e] transition-colors"
             >
@@ -214,6 +232,7 @@ export default function CustomDateTimePicker({ value, onChange, isAllDay, label,
 
               return (
                 <button
+                  type="button"
                   key={i}
                   onClick={() => {
                     if (!isPast) handleDaySelect(d);

@@ -36,6 +36,7 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
   const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [defaultModalTitle, setDefaultModalTitle] = useState("");
+  const [isFromTask, setIsFromTask] = useState(false);
 
   const { calendarWidgetCollapsed, setCalendarWidgetCollapsed } = useUiStore();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -161,6 +162,7 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     const handleAddToCal = (e: any) => {
       setDefaultModalTitle(e.detail.title);
       setSelectedEvent(null);
+      setIsFromTask(true);
       setIsModalOpen(true);
     };
     window.addEventListener("chronoa-add-to-calendar", handleAddToCal);
@@ -229,6 +231,7 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
   const handleEventClick = (e: CalendarEvent) => {
     if (variant === "tasks") {
       setSelectedEvent(e);
+      setIsFromTask(false);
       setIsModalOpen(true);
     }
   };
@@ -538,11 +541,15 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
 
       <EventModal
         isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
+        onClose={() => {
+          setIsModalOpen(false);
+          setIsFromTask(false);
+        }}
         onSave={handleSaveEvent}
         onDelete={handleDeleteEvent}
         initialEvent={selectedEvent}
         defaultTitle={defaultModalTitle}
+        showDayPreview={variant === "tasks" && isFromTask}
       />
     </>
   );

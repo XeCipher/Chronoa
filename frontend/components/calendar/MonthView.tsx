@@ -15,6 +15,7 @@ import {
   startOfDay,
   endOfDay,
   addDays,
+  addHours,
   differenceInCalendarDays,
 } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
@@ -30,7 +31,7 @@ interface Props {
   eventColors: Record<string, string>;
   selectedDate: Date;
   isMobile: boolean;
-  openAddModal: (start: Date) => void;
+  openAddModal: (start: Date, end?: Date) => void;
 }
 
 const formatEventTime = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : format(d, "h:mm a"));
@@ -44,6 +45,15 @@ const DOT_COLORS: Record<string, string> = {
   sage: "bg-[#7ca982] dark:bg-[#6a9a70]",
 };
 
+const PILL_ACCENTS: Record<string, string> = {
+  amber: "border-l-[#c2956e] dark:border-l-[#d1a784]",
+  blue: "border-l-blue-500 dark:border-l-blue-400",
+  purple: "border-l-purple-500 dark:border-l-purple-400",
+  rose: "border-l-rose-500 dark:border-l-rose-400",
+  emerald: "border-l-emerald-500 dark:border-l-emerald-400",
+  sage: "border-l-[#7ca982] dark:border-l-[#8cbd92]",
+};
+
 export default function MonthView({
   currentDate,
   events,
@@ -53,12 +63,14 @@ export default function MonthView({
   eventColors,
   selectedDate,
   isMobile: isMobileProp,
+  openAddModal,
 }: Props) {
   const gridRef = useRef<HTMLDivElement>(null);
   const rightPanelScrollRef = useRef<HTMLDivElement>(null);
   const scrollTimeout = useRef<NodeJS.Timeout | null>(null);
   const [isUserScrolling, setIsUserScrolling] = useState(false);
   const [dragOverDayIdx, setDragOverDayIdx] = useState<number | null>(null);
+  const [draggedEvent, setDraggedEvent] = useState<CalendarEvent | null>(null);
   const [slotCapacities, setSlotCapacities] = useState<{ maxFitAll: number; maxWithMore: number }>({
     maxFitAll: 3,
     maxWithMore: 2,
@@ -175,6 +187,23 @@ export default function MonthView({
     return () => clearTimeout(timer);
   }, [selectedDate, selectedDayEvents, isUserScrolling]);
 
+  const clearDragState = () => {
+    setDragOverDayIdx(null);
+    setDraggedEvent(null);
+  };
+
+  const handleCellDoubleClick = (day: Date) => {
+    if (isMobile) return;
+    const start = new Date(day);
+    if (isToday(day)) {
+      const now = new Date();
+      start.setHours(Math.min(22, now.getHours() + 1), 0, 0, 0);
+    } else {
+      start.setHours(9, 0, 0, 0);
+    }
+    openAddModal(start, addHours(start, 1));
+  };
+
   return (
     <div
       className={`flex flex-col lg:flex-row gap-4 h-full w-full overflow-y-auto lg:overflow-hidden no-scrollbar ${
@@ -208,6 +237,7 @@ export default function MonthView({
               const isCurrMonth = isSameMonth(day, currentDate);
               const isTodayDate = isToday(day);
               const isSelected = isSameDay(day, selectedDate);
+              const isDropActive = dragOverDayIdx === i;
 
               const fitsAll = dayEvents.length <= slotCapacities.maxFitAll;
               const visibleEvents = fitsAll ? dayEvents : dayEvents.slice(0, slotCapacities.maxWithMore);
@@ -219,15 +249,21 @@ export default function MonthView({
                 <div
                   key={i}
                   onClick={() => onDayClick(day)}
+                  onDoubleClick={() => handleCellDoubleClick(day)}
                   onDragOver={(e) => {
                     if (onEventMove) {
                       e.preventDefault();
-                      setDragOverDayIdx(i);
+                      e.dataTransfer.dropEffect = "move";
+                      if (dragOverDayIdx !== i) setDragOverDayIdx(i);
                     }
                   }}
-                  onDragLeave={() => setDragOverDayIdx((prev) => (prev === i ? null : prev))}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOverDayIdx((prev) => (prev === i ? null : prev));
+                    }
+                  }}
                   onDrop={(e) => {
-                    setDragOverDayIdx(null);
+                    clearDragState();
                     if (!onEventMove) return;
                     e.preventDefault();
 
@@ -278,8 +314,16 @@ export default function MonthView({
                       );
                     })()}
 
-                  {dragOverDayIdx === i && !isSelected && (
-                    <div className="absolute inset-0 bg-[#c2956e]/10 dark:bg-[#b0855f]/15 ring-1 ring-inset ring-[#c2956e]/50 z-0 pointer-events-none" />
+                  {isDropActive && (
+                    <div className="absolute inset-0 bg-[#c2956e]/15 dark:bg-[#b0855f]/20 ring-2 ring-inset ring-[#c2956e]/70 dark:ring-[#d1a784]/70 z-20 pointer-events-none flex items-end justify-center p-1">
+                      <span className="hidden lg:inline-flex px-2 py-0.5 rounded-md bg-[#3d3b33] dark:bg-[#f0f0f0] text-white dark:text-[#141414] text-[9px] font-bold tracking-tight shadow-md truncate max-w-full">
+                        {draggedEvent
+                          ? draggedEvent.is_all_day
+                            ? `Move to ${format(day, "MMM d")}`
+                            : `${format(day, "MMM d")} · ${formatEventTime(new Date(draggedEvent.start_time))}`
+                          : `Drop · ${format(day, "MMM d")}`}
+                      </span>
+                    </div>
                   )}
 
                   <div className="flex justify-between items-start mb-0.5 md:mb-1 relative z-10 shrink-0">
@@ -309,31 +353,42 @@ export default function MonthView({
                       const isStart = startStr === dayStr;
                       const isEnd = endStr === dayStr;
                       const colorClasses = eventColors[event.color] || eventColors["amber"];
+                      const accentBar = PILL_ACCENTS[event.color] || PILL_ACCENTS.amber;
 
                       const durationMins =
                         (new Date(event.end_time).getTime() - new Date(event.start_time).getTime()) / 60000;
                       const showTime = durationMins >= 45;
                       const canDrag = !event.is_readonly && Boolean(onEventMove);
+                      const isBeingDragged = draggedEvent?.id === event.id;
 
                       return (
                         <div
                           key={event.id}
                           draggable={canDrag}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDayClick(day);
+                            onEventClick(event);
+                          }}
+                          onDoubleClick={(e) => e.stopPropagation()}
                           onDragStart={(e) => {
                             if (!canDrag) return;
                             e.stopPropagation();
+                            e.dataTransfer.effectAllowed = "move";
                             e.dataTransfer.setData("text/plain", event.id);
                             e.dataTransfer.setData("sourceDay", dayStr);
+                            setDraggedEvent(event);
                           }}
-                          className={`px-1.5 py-0.5 text-[10px] leading-[14px] font-semibold flex items-center border border-transparent shadow-sm shrink-0 ${
-                            canDrag ? "cursor-grab active:cursor-grabbing" : ""
-                          } ${colorClasses} ${isStart ? "rounded-md md:rounded-md" : "rounded-none border-l-0"} ${
-                            isEnd ? "rounded-md md:rounded-md" : "rounded-none border-r-0"
-                          }`}
+                          onDragEnd={clearDragState}
+                          className={`px-1.5 py-0.5 text-[10px] leading-[14px] font-semibold flex items-center border border-transparent shadow-sm shrink-0 transition-opacity ${
+                            canDrag ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+                          } ${isBeingDragged ? "opacity-35" : "opacity-100 hover:brightness-95 dark:hover:brightness-110"} ${colorClasses} ${
+                            isStart ? `rounded-md border-l-[3px] ${accentBar}` : "rounded-none border-l-0"
+                          } ${isEnd ? "rounded-md" : "rounded-none border-r-0"}`}
                         >
                           <div className="flex-1 truncate min-w-0 pr-1">{event.title}</div>
                           {!event.is_all_day && showTime && (
-                            <div className="opacity-70 text-[8px] font-bold tracking-wider shrink-0 hidden md:block text-right">
+                            <div className="opacity-75 text-[8px] font-bold tracking-wider shrink-0 hidden md:block text-right">
                               <span>{formatEventTime(new Date(event.start_time))}</span>
                               <span className="hidden xl:inline"> - {formatEventTime(new Date(event.end_time))}</span>
                             </div>
@@ -413,7 +468,9 @@ export default function MonthView({
               const activeBorder = isHappeningNow
                 ? "ring-1 ring-offset-1 ring-offset-transparent ring-[#c2956e] dark:ring-[#b0855f]"
                 : "border border-[#e0ddd5] dark:border-[#333]";
-              const dimClass = isPast ? "opacity-40 grayscale-[20%]" : "opacity-100";
+              const accentBar = PILL_ACCENTS[e.color] || PILL_ACCENTS.amber;
+              const isBeingDragged = draggedEvent?.id === e.id;
+              const dimClass = isBeingDragged ? "opacity-35" : isPast ? "opacity-40 grayscale-[20%]" : "opacity-100";
               const canDrag = !e.is_readonly && Boolean(onEventMove);
 
               return (
@@ -423,11 +480,14 @@ export default function MonthView({
                   onDragStart={(ev) => {
                     if (!canDrag) return;
                     ev.stopPropagation();
+                    ev.dataTransfer.effectAllowed = "move";
                     ev.dataTransfer.setData("text/plain", e.id);
                     ev.dataTransfer.setData("sourceDay", format(selectedDate, "yyyy-MM-dd"));
+                    setDraggedEvent(e);
                   }}
+                  onDragEnd={clearDragState}
                   onClick={() => onEventClick(e)}
-                  className={`month-event-card px-4 py-3 rounded-[1rem] ${
+                  className={`month-event-card px-4 py-3 rounded-[1rem] border-l-[3px] ${accentBar} ${
                     canDrag ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
                   } hover:scale-[1.02] transition-all shadow-sm flex justify-between items-center ${
                     eventColors[e.color] || eventColors["amber"]
