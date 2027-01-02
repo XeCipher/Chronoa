@@ -2,6 +2,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { isValidHomeClockStyle, type HomeClockStyle } from '@/lib/clockStyles';
+import { isValidWeekStartDay, type WeekStartDay } from '@/lib/calendarTime';
 
 type TasksView = 'focus' | 'archive' | 'trash';
 type NotesTab = 'notes' | 'journal' | 'trash';
@@ -45,6 +46,8 @@ interface UiState {
   notesTab: NotesTab;
   sessionsFilter: SessionsFilter;
   calendarView: CalendarView;
+  multiDayCount: number;
+  weekStartsOn: WeekStartDay;
   hotkeysEnabled: boolean;
   disabledHotkeys: string[];
   moveCompletedToBottom: boolean;
@@ -91,6 +94,8 @@ interface UiState {
   setNotesTab: (tab: NotesTab) => void;
   setSessionsFilter: (filter: SessionsFilter) => void;
   setCalendarView: (view: CalendarView) => void;
+  setMultiDayCount: (count: number) => void;
+  setWeekStartsOn: (day: WeekStartDay) => void;
   setHotkeysEnabled: (enabled: boolean) => void;
   setDisabledHotkeys: (keys: string[]) => void;
   setMoveCompletedToBottom: (val: boolean) => void;
@@ -146,6 +151,8 @@ export const useUiStore = create<UiState>()(
       notesTab: 'notes',
       sessionsFilter: 'all',
       calendarView: 'month',
+      multiDayCount: 2,
+      weekStartsOn: 0,
       hotkeysEnabled: true,
       disabledHotkeys: [],
       moveCompletedToBottom: true,
@@ -200,6 +207,12 @@ export const useUiStore = create<UiState>()(
       setNotesTab: (tab) => set({ notesTab: tab }),
       setSessionsFilter: (filter) => set({ sessionsFilter: filter }),
       setCalendarView: (view) => set({ calendarView: view }),
+      setMultiDayCount: (count) => {
+        const parsed = Math.round(Number(count));
+        const clamped = Number.isFinite(parsed) ? Math.min(7, Math.max(2, parsed)) : 2;
+        set({ multiDayCount: clamped });
+      },
+      setWeekStartsOn: (day) => set({ weekStartsOn: isValidWeekStartDay(day) ? day : 0 }),
       setHotkeysEnabled: (hotkeysEnabled) => set({ hotkeysEnabled }),
       setDisabledHotkeys: (keys) => set({ disabledHotkeys: keys }),
       setMoveCompletedToBottom: (val) => set({ moveCompletedToBottom: val }),
@@ -259,6 +272,12 @@ export const useUiStore = create<UiState>()(
           state.setHomeClockStyle('fullscreen');
         } else if (!isValidHomeClockStyle(state.homeClockStyle)) {
           state.setHomeClockStyle('editorial');
+        }
+        if (!Number.isInteger(state.multiDayCount) || state.multiDayCount < 2 || state.multiDayCount > 7) {
+          state.setMultiDayCount(2);
+        }
+        if (!isValidWeekStartDay(state.weekStartsOn)) {
+          state.setWeekStartsOn(0);
         }
       },
       partialize: (state) =>

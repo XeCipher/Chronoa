@@ -19,7 +19,13 @@ import {
   differenceInCalendarDays,
 } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
-import { getAllDayDateRange, getEventLocalDayRange } from "@/lib/calendarTime";
+import {
+  WEEKDAY_SHORT_LABELS,
+  getAllDayDateRange,
+  getEventLocalDayRange,
+  getOrderedWeekdayLabels,
+  type WeekStartDay,
+} from "@/lib/calendarTime";
 import { MapPin, Video } from "lucide-react";
 
 interface Props {
@@ -32,6 +38,7 @@ interface Props {
   selectedDate: Date;
   isMobile: boolean;
   openAddModal: (start: Date, end?: Date) => void;
+  weekStartsOn?: WeekStartDay;
 }
 
 const formatEventTime = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : format(d, "h:mm a"));
@@ -64,6 +71,7 @@ export default function MonthView({
   selectedDate,
   isMobile: isMobileProp,
   openAddModal,
+  weekStartsOn = 0,
 }: Props) {
   const gridRef = useRef<HTMLDivElement>(null);
   const rightPanelScrollRef = useRef<HTMLDivElement>(null);
@@ -101,10 +109,15 @@ export default function MonthView({
 
   const days = useMemo(() => {
     const monthStart = startOfMonth(currentDate);
-    const startDate = startOfWeek(monthStart);
-    const endDate = endOfWeek(endOfMonth(currentDate));
+    const startDate = startOfWeek(monthStart, { weekStartsOn });
+    const endDate = endOfWeek(endOfMonth(currentDate), { weekStartsOn });
     return eachDayOfInterval({ start: startDate, end: endDate });
-  }, [currentDate]);
+  }, [currentDate, weekStartsOn]);
+
+  const orderedWeekdays = useMemo(
+    () => getOrderedWeekdayLabels(WEEKDAY_SHORT_LABELS, weekStartsOn),
+    [weekStartsOn]
+  );
 
   const rowsCount = days.length / 7;
 
@@ -165,19 +178,26 @@ export default function MonthView({
         const container = rightPanelScrollRef.current;
         const now = new Date();
 
-        const firstFutureIndex = selectedDayEvents.findIndex((e) => {
-          const { endDay } = getEventLocalDayRange(e);
-          const evEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
-          return evEnd > now;
-        });
+        // Skip all-day items when timed events exist so we still scroll down to what's up next
+        let firstActiveOrUpcomingIndex = selectedDayEvents.findIndex(
+          (e) => !e.is_all_day && new Date(e.end_time) > now
+        );
+        if (firstActiveOrUpcomingIndex === -1 && !selectedDayEvents.some((e) => !e.is_all_day)) {
+          firstActiveOrUpcomingIndex = selectedDayEvents.findIndex((e) => {
+            const { endDay } = getEventLocalDayRange(e);
+            return endOfDay(endDay) > now;
+          });
+        }
 
-        if (firstFutureIndex !== -1) {
+        if (firstActiveOrUpcomingIndex !== -1) {
           const eventNodes = container.querySelectorAll(".month-event-card");
-          if (eventNodes[firstFutureIndex]) {
-            const targetEl = eventNodes[firstFutureIndex] as HTMLElement;
-            const offsetTop = targetEl.offsetTop - 16;
-            container.scrollTo({ top: Math.max(0, offsetTop), behavior: "smooth" });
+          let offsetTop = 0;
+          if (firstActiveOrUpcomingIndex > 0 && eventNodes[firstActiveOrUpcomingIndex - 1]) {
+            // Keep the bottom half of the last past event peeking above so it's clear earlier items exist
+            const prevEl = eventNodes[firstActiveOrUpcomingIndex - 1] as HTMLElement;
+            offsetTop = prevEl.offsetTop + prevEl.offsetHeight / 2;
           }
+          container.scrollTo({ top: Math.max(0, offsetTop), behavior: "smooth" });
         } else {
           container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
         }
@@ -217,7 +237,7 @@ export default function MonthView({
       >
         <div className="flex flex-col h-full w-full">
           <div className="grid grid-cols-7 border-b border-[#e0ddd5] dark:border-[#333] bg-[#f7f5f0]/50 dark:bg-[#222]/50 shrink-0 w-full">
-            {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => (
+            {orderedWeekdays.map((day) => (
               <div
                 key={day}
                 className="py-2 md:py-3 text-center text-[9px] md:text-[10px] font-bold uppercase tracking-widest text-[#b0ad9a] dark:text-[#7a7a7a]"
@@ -454,7 +474,7 @@ export default function MonthView({
           ref={rightPanelScrollRef}
           onWheel={handleUserScroll}
           onTouchMove={handleUserScroll}
-          className="flex-1 overflow-y-auto no-scrollbar p-3 md:p-4 space-y-2"
+          className="relative flex-1 overflow-y-auto no-scrollbar p-3 md:p-4 space-y-2"
         >
           {selectedDayEvents.length > 0 ? (
             selectedDayEvents.map((e) => {

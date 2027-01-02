@@ -8,6 +8,7 @@ import SidebarNav from "@/components/ui/SidebarNav";
 import { useUiStore } from "@/store/uiStore";
 import { useTimerStore } from "@/store/timerStore";
 import { isValidHomeClockStyle } from "@/lib/clockStyles";
+import { isValidWeekStartDay } from "@/lib/calendarTime";
 import {
   clearTaskStorageCaches,
   resetAllTaskSyncStores,
@@ -114,6 +115,21 @@ const applyProfileSettings = (rec: any) => {
     rec.home_clock_style !== state.homeClockStyle
   ) {
     state.setHomeClockStyle(rec.home_clock_style);
+  }
+  if (
+    typeof rec.multi_day_count === "number" &&
+    Number.isInteger(rec.multi_day_count) &&
+    rec.multi_day_count >= 2 &&
+    rec.multi_day_count <= 7 &&
+    rec.multi_day_count !== state.multiDayCount
+  ) {
+    state.setMultiDayCount(rec.multi_day_count);
+  }
+  if (
+    isValidWeekStartDay(rec.week_starts_on) &&
+    rec.week_starts_on !== state.weekStartsOn
+  ) {
+    state.setWeekStartsOn(rec.week_starts_on);
   }
 };
 

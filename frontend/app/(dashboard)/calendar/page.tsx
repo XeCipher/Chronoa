@@ -5,7 +5,22 @@ import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { supabase } from "@/lib/supabase";
 import { CalendarEvent } from "@/types/app.types";
 import { useUiStore } from "@/store/uiStore";
-import { CalendarDays, ChevronLeft, ChevronRight, Plus, Search, AlertCircle } from "lucide-react";
+import {
+  WEEKDAY_FULL_LABELS,
+  WEEKDAY_NARROW_LABELS,
+  getMonthGridOffset,
+  getOrderedWeekdayLabels,
+  type WeekStartDay,
+} from "@/lib/calendarTime";
+import {
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  Search,
+  AlertCircle,
+  SlidersHorizontal,
+} from "lucide-react";
 import {
   format,
   addMonths,
@@ -52,6 +67,8 @@ const EVENT_COLORS: Record<string, string> = {
   emerald: "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800",
   sage: "bg-[#7ca982]/20 dark:bg-[#7ca982]/20 text-[#5a8060] dark:text-[#8cbd92] border-[#7ca982]/30",
 };
+
+const MULTI_DAY_OPTIONS = [2, 3, 4, 5, 6, 7] as const;
 
 const CALENDAR_CACHE_KEY = "chronoa_cache_calendar_main";
 
@@ -284,7 +301,15 @@ const applyOptimisticDeleteToRaw = (
 };
 
 export default function CalendarPage() {
-  const { calendarView, setCalendarView, showConfirmDialog } = useUiStore();
+  const {
+    calendarView,
+    setCalendarView,
+    multiDayCount,
+    setMultiDayCount,
+    weekStartsOn,
+    setWeekStartsOn,
+    showConfirmDialog,
+  } = useUiStore();
 
   const [referenceDate, setReferenceDate] = useState(startOfDay(new Date()));
   const referenceDateRef = useRef(referenceDate);
@@ -312,6 +337,11 @@ export default function CalendarPage() {
   const desktopSearchRef = useRef<HTMLDivElement>(null);
   const [targetScrollTime, setTargetScrollTime] = useState<string | null>(null);
 
+  // Display Preferences Popover States (Start of Week + Desktop 2D-7D)
+  const [isPrefsOpen, setIsPrefsOpen] = useState(false);
+  const mobilePrefsRef = useRef<HTMLDivElement>(null);
+  const desktopPrefsRef = useRef<HTMLDivElement>(null);
+
   const [scrollToNowTrigger, setScrollToNowTrigger] = useState(0);
 
   // Date Picker States
@@ -325,6 +355,34 @@ export default function CalendarPage() {
   const [dragTimeRange, setDragTimeRange] = useState<{ start: Date; end: Date } | null>(null);
   const [defaultBaseDate, setDefaultBaseDate] = useState<Date | null>(null);
   const [isMobile, setIsMobile] = useState(false);
+
+  const effectiveMultiDayCount = isMobile ? 2 : multiDayCount;
+
+  const persistCalendarPref = useCallback(
+    async (key: "week_starts_on" | "multi_day_count", value: number) => {
+      const userId = await getActiveCalendarUserId();
+      if (!userId) return;
+      const { error } = await supabase
+        .from("profiles")
+        .update({ [key]: value })
+        .eq("id", userId);
+      // Ignore missing-column errors if the optional Supabase migration hasn't been run yet
+      if (error && error.code !== "PGRST204" && error.code !== "42703") {
+        console.error(`Failed to update ${key}:`, error);
+      }
+    },
+    []
+  );
+
+  const handleWeekStartChange = (day: WeekStartDay) => {
+    setWeekStartsOn(day);
+    void persistCalendarPref("week_starts_on", day);
+  };
+
+  const handleMultiDayCountChange = (count: number) => {
+    setMultiDayCount(count);
+    void persistCalendarPref("multi_day_count", count);
+  };
 
   useEffect(() => {
     const handleResize = () => setIsMobile(window.innerWidth < 768);
@@ -353,6 +411,13 @@ export default function CalendarPage() {
         setIsSearchOpen(false);
       }
       if (
+        isPrefsOpen &&
+        (!mobilePrefsRef.current || !mobilePrefsRef.current.contains(target)) &&
+        (!desktopPrefsRef.current || !desktopPrefsRef.current.contains(target))
+      ) {
+        setIsPrefsOpen(false);
+      }
+      if (
         isDatePickerOpen &&
         datePickerRef.current &&
         !datePickerRef.current.contains(target) &&
@@ -364,7 +429,7 @@ export default function CalendarPage() {
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isSearchOpen, isDatePickerOpen]);
+  }, [isSearchOpen, isPrefsOpen, isDatePickerOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -375,13 +440,21 @@ export default function CalendarPage() {
 
       if (e.key === "Escape") {
         if (isSearchOpen) setIsSearchOpen(false);
+        if (isPrefsOpen) setIsPrefsOpen(false);
         if (isDatePickerOpen) setIsDatePickerOpen(false);
         return;
       }
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (calendarView === "month" && !isModalOpen && !isSyncErrorModalOpen && !isSearchOpen && !isDatePickerOpen) {
+      if (
+        calendarView === "month" &&
+        !isModalOpen &&
+        !isSyncErrorModalOpen &&
+        !isSearchOpen &&
+        !isPrefsOpen &&
+        !isDatePickerOpen
+      ) {
         if (e.key === "ArrowLeft") {
           e.preventDefault();
           setReferenceDate((prev) => addDays(prev, -1));
@@ -399,7 +472,7 @@ export default function CalendarPage() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isSearchOpen, isDatePickerOpen, calendarView, isModalOpen, isSyncErrorModalOpen]);
+  }, [isSearchOpen, isPrefsOpen, isDatePickerOpen, calendarView, isModalOpen, isSyncErrorModalOpen]);
 
   const persistRawCache = useCallback((userId: string | null, list: CalendarEvent[]) => {
     try {
@@ -531,7 +604,10 @@ export default function CalendarPage() {
     }
   }, [referenceDate, fetchedYear]);
 
-  const weekStartDate = useMemo(() => startOfWeek(referenceDate), [referenceDate]);
+  const weekStartDate = useMemo(
+    () => startOfWeek(referenceDate, { weekStartsOn }),
+    [referenceDate, weekStartsOn]
+  );
 
   // Expand recurring rules strictly for the active visible view so even year 2035+ renders instantly
   const visibleEvents = useMemo(() => {
@@ -539,21 +615,21 @@ export default function CalendarPage() {
     let rangeEnd: Date;
 
     if (calendarView === "month") {
-      rangeStart = startOfWeek(startOfMonth(referenceDate));
-      rangeEnd = endOfWeek(endOfMonth(referenceDate));
+      rangeStart = startOfWeek(startOfMonth(referenceDate), { weekStartsOn });
+      rangeEnd = endOfWeek(endOfMonth(referenceDate), { weekStartsOn });
     } else if (calendarView === "week") {
       rangeStart = startOfDay(weekStartDate);
       rangeEnd = endOfDay(addDays(weekStartDate, 6));
     } else if (calendarView === "2-day") {
       rangeStart = startOfDay(referenceDate);
-      rangeEnd = endOfDay(addDays(referenceDate, 1));
+      rangeEnd = endOfDay(addDays(referenceDate, effectiveMultiDayCount - 1));
     } else {
       rangeStart = startOfDay(referenceDate);
       rangeEnd = endOfDay(referenceDate);
     }
 
     return expandRecurringEvents(rawEvents, rangeStart, rangeEnd);
-  }, [rawEvents, calendarView, referenceDate, weekStartDate]);
+  }, [rawEvents, calendarView, referenceDate, weekStartDate, weekStartsOn, effectiveMultiDayCount]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -597,20 +673,23 @@ export default function CalendarPage() {
   }, [searchQuery, rawEvents, referenceDate]);
 
   const handlePrev = () => {
+    setTargetScrollTime(null);
     if (calendarView === "month") setReferenceDate((prev) => subMonths(prev, 1));
-    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev), -1));
-    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, -1));
+    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev, { weekStartsOn }), -1));
+    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, isMobile ? -1 : -effectiveMultiDayCount));
     else setReferenceDate((prev) => addDays(prev, -1));
   };
 
   const handleNext = () => {
+    setTargetScrollTime(null);
     if (calendarView === "month") setReferenceDate((prev) => addMonths(prev, 1));
-    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev), 1));
-    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, 1));
+    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev, { weekStartsOn }), 1));
+    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, isMobile ? 1 : effectiveMultiDayCount));
     else setReferenceDate((prev) => addDays(prev, 1));
   };
 
   const handleToday = () => {
+    setTargetScrollTime(null);
     setReferenceDate(startOfDay(new Date()));
     setScrollToNowTrigger(Date.now());
   };
@@ -624,7 +703,7 @@ export default function CalendarPage() {
       if (now >= startOfDay(weekStartDate) && now <= endOfDay(end)) return now;
       return weekStartDate;
     } else if (calendarView === "2-day") {
-      const end = addDays(referenceDate, 1);
+      const end = addDays(referenceDate, effectiveMultiDayCount - 1);
       if (now >= startOfDay(referenceDate) && now <= endOfDay(end)) return now;
       return referenceDate;
     } else {
@@ -768,13 +847,20 @@ export default function CalendarPage() {
     setIsSearchOpen(false);
   };
 
+  const formatDateRangeTitle = (start: Date, end: Date) => {
+    if (start.getFullYear() !== end.getFullYear()) {
+      return `${format(start, "MMM d, yyyy")} - ${format(end, "MMM d, yyyy")}`;
+    }
+    return `${format(start, "MMM d")} - ${format(end, "MMM d, yyyy")}`;
+  };
+
   const displayTitle = () => {
     if (calendarView === "month") return format(referenceDate, "MMMM yyyy");
     if (calendarView === "week") {
-      return `${format(weekStartDate, "MMM d")} - ${format(addDays(weekStartDate, 6), "MMM d, yyyy")}`;
+      return formatDateRangeTitle(weekStartDate, addDays(weekStartDate, 6));
     }
     if (calendarView === "2-day") {
-      return `${format(referenceDate, "MMM d")} - ${format(addDays(referenceDate, 1), "MMM d, yyyy")}`;
+      return formatDateRangeTitle(referenceDate, addDays(referenceDate, effectiveMultiDayCount - 1));
     }
     return format(referenceDate, "MMMM d, yyyy");
   };
@@ -800,6 +886,77 @@ export default function CalendarPage() {
     );
   };
 
+  const renderPrefsPopover = () => (
+    <div
+      className="absolute top-[calc(100%+8px)] right-0 w-[268px] bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[1.5rem] shadow-xl z-[100] p-4 animate-fade-up"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[10px] font-bold uppercase tracking-widest text-[#b0ad9a] dark:text-[#7a7a7a]">
+            Start of Week
+          </span>
+          <span className="text-[10px] font-semibold text-[#c2956e] dark:text-[#d1a784]">
+            {WEEKDAY_FULL_LABELS[weekStartsOn]}
+          </span>
+        </div>
+        <div className="grid grid-cols-7 gap-1 bg-[#f7f5f0] dark:bg-[#252525] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333] shadow-inner">
+          {WEEKDAY_NARROW_LABELS.map((label, dayIdx) => {
+            const dayValue = dayIdx as WeekStartDay;
+            const isActive = weekStartsOn === dayValue;
+            return (
+              <button
+                key={dayIdx}
+                type="button"
+                title={WEEKDAY_FULL_LABELS[dayValue]}
+                aria-label={WEEKDAY_FULL_LABELS[dayValue]}
+                onClick={() => handleWeekStartChange(dayValue)}
+                className={`h-7 rounded-full text-[10px] font-bold transition-all ${
+                  isActive
+                    ? "bg-[#c2956e] dark:bg-[#b0855f] text-white shadow-sm"
+                    : "text-[#888] hover:text-[#3d3b33] dark:hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Multi-day customization stays tablet/desktop only since phones use 2D */}
+      <div className="hidden md:block pt-3.5 mt-3.5 border-t border-[#e0ddd5] dark:border-[#2a2a2a]">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[10px] font-bold uppercase tracking-widest text-[#b0ad9a] dark:text-[#7a7a7a]">
+            Multi-Day View
+          </span>
+          <span className="text-[10px] font-semibold text-[#c2956e] dark:text-[#d1a784]">
+            {multiDayCount} Days
+          </span>
+        </div>
+        <div className="grid grid-cols-6 gap-1 bg-[#f7f5f0] dark:bg-[#252525] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333] shadow-inner">
+          {MULTI_DAY_OPTIONS.map((count) => {
+            const isActive = multiDayCount === count;
+            return (
+              <button
+                key={count}
+                type="button"
+                onClick={() => handleMultiDayCountChange(count)}
+                className={`h-7 rounded-full text-[10px] font-bold transition-all ${
+                  isActive
+                    ? "bg-[#c2956e] dark:bg-[#b0855f] text-white shadow-sm"
+                    : "text-[#888] hover:text-[#3d3b33] dark:hover:text-white"
+                }`}
+              >
+                {count}D
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+
   const renderDatePicker = () => {
     if (calendarView === "month") {
       return (
@@ -812,6 +969,7 @@ export default function CalendarPage() {
             <button
               onClick={(e) => {
                 e.stopPropagation();
+                setTargetScrollTime(null);
                 setReferenceDate(subYears(referenceDate, 1));
               }}
               className="p-1.5 text-[#888] bg-[#f7f5f0] dark:bg-[#252525] rounded-lg hover:text-[#c2956e] transition-colors"
@@ -824,6 +982,7 @@ export default function CalendarPage() {
             <button
               onClick={(e) => {
                 e.stopPropagation();
+                setTargetScrollTime(null);
                 setReferenceDate(addYears(referenceDate, 1));
               }}
               className="p-1.5 text-[#888] bg-[#f7f5f0] dark:bg-[#252525] rounded-lg hover:text-[#c2956e] transition-colors"
@@ -841,6 +1000,7 @@ export default function CalendarPage() {
                     e.stopPropagation();
                     const d = new Date(referenceDate);
                     d.setMonth(i);
+                    setTargetScrollTime(null);
                     setReferenceDate(startOfDay(d));
                     setIsDatePickerOpen(false);
                   }}
@@ -861,8 +1021,9 @@ export default function CalendarPage() {
 
     const year = pickerMonth.getFullYear();
     const month = pickerMonth.getMonth();
-    const firstDay = new Date(year, month, 1).getDay();
+    const firstDay = getMonthGridOffset(year, month, weekStartsOn);
     const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const orderedWeekdays = getOrderedWeekdayLabels(WEEKDAY_NARROW_LABELS, weekStartsOn);
 
     const gridDays = (Array.from({ length: firstDay }, () => null) as (Date | null)[]).concat(
       Array.from({ length: daysInMonth }, (_, i) => new Date(year, month, i + 1))
@@ -870,11 +1031,11 @@ export default function CalendarPage() {
 
     const isSelectedFn = (d: Date) => {
       if (calendarView === "week") {
-        const start = startOfWeek(referenceDate);
-        const end = endOfWeek(referenceDate);
+        const start = startOfWeek(referenceDate, { weekStartsOn });
+        const end = endOfWeek(referenceDate, { weekStartsOn });
         return d >= start && d <= end;
       } else if (calendarView === "2-day") {
-        const end = addDays(referenceDate, 1);
+        const end = addDays(referenceDate, effectiveMultiDayCount - 1);
         return d >= startOfDay(referenceDate) && d <= endOfDay(end);
       } else {
         return isSameDay(d, referenceDate);
@@ -911,7 +1072,7 @@ export default function CalendarPage() {
           </button>
         </div>
         <div className="grid grid-cols-7 gap-1 text-center mb-2">
-          {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => (
+          {orderedWeekdays.map((d, i) => (
             <span key={i} className="text-[9px] font-bold text-[#b0ad9a]">
               {d}
             </span>
@@ -927,6 +1088,7 @@ export default function CalendarPage() {
                 key={i}
                 onClick={(e) => {
                   e.stopPropagation();
+                  setTargetScrollTime(null);
                   setReferenceDate(startOfDay(d));
                   setIsDatePickerOpen(false);
                 }}
@@ -962,6 +1124,8 @@ export default function CalendarPage() {
               ref={titleRef}
               onClick={() => {
                 if (!isDatePickerOpen) setPickerMonth(startOfMonth(referenceDate));
+                setIsSearchOpen(false);
+                setIsPrefsOpen(false);
                 setIsDatePickerOpen(!isDatePickerOpen);
               }}
               className="flex items-center gap-2.5 text-[#3d3b33] dark:text-[#f0f0f0] min-w-0 pr-2 cursor-pointer hover:opacity-80 transition-opacity"
@@ -976,7 +1140,7 @@ export default function CalendarPage() {
 
             {isDatePickerOpen && renderDatePicker()}
 
-            <div className="lg:hidden relative shrink-0 flex items-center gap-2" ref={mobileSearchRef}>
+            <div className="lg:hidden relative shrink-0 flex items-center gap-2">
               {syncErrors.length > 0 && (
                 <button
                   onClick={() => setIsSyncErrorModalOpen(true)}
@@ -985,56 +1149,83 @@ export default function CalendarPage() {
                   <AlertCircle size={16} />
                 </button>
               )}
-              <button
-                onClick={() => setIsSearchOpen(!isSearchOpen)}
-                className={`w-10 h-10 flex items-center justify-center rounded-full transition-colors shadow-sm border ${
-                  isSearchOpen
-                    ? "bg-[#c2956e] text-white border-[#c2956e]"
-                    : "bg-white dark:bg-[#1a1a1a] text-[#888] hover:text-[#c2956e] border-[#e0ddd5] dark:border-[#333]"
-                }`}
-              >
-                <Search size={16} />
-              </button>
 
-              {isSearchOpen && (
-                <div className="absolute top-[calc(100%+8px)] right-0 w-[280px] bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[1.5rem] shadow-xl z-[100] p-4 animate-fade-up">
-                  <div className="relative w-full mb-3">
-                    <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-[#b0ad9a]" size={16} />
-                    <input
-                      autoFocus
-                      value={searchInput}
-                      onChange={(e) => setSearchInput(e.target.value)}
-                      placeholder="Search events..."
-                      spellCheck={false}
-                      className="w-full bg-[#f7f5f0] dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#444] rounded-xl pl-11 pr-4 py-3 outline-none focus:border-[#c2956e] text-sm text-[#3d3b33] dark:text-[#f0f0f0] transition-all shadow-sm"
-                    />
-                  </div>
-                  <div className="max-h-[300px] overflow-y-auto no-scrollbar space-y-1">
-                    {searchQuery ? (
-                      searchResults.length > 0 ? (
-                        searchResults.map((e) => (
-                          <div
-                            key={e.id}
-                            onClick={() => handleSearchResultClick(e)}
-                            className="p-3 rounded-xl hover:bg-[#f7f5f0] dark:hover:bg-[#222] cursor-pointer transition-colors border border-transparent hover:border-[#e0ddd5] dark:hover:border-[#333]"
-                          >
-                            <div className="text-sm font-semibold truncate text-[#3d3b33] dark:text-white">
-                              {renderHighlightedText(e.title)}
+              <div className="relative" ref={mobilePrefsRef}>
+                <button
+                  type="button"
+                  aria-label="Calendar display settings"
+                  onClick={() => {
+                    setIsSearchOpen(false);
+                    setIsDatePickerOpen(false);
+                    setIsPrefsOpen((prev) => !prev);
+                  }}
+                  className={`w-10 h-10 flex items-center justify-center rounded-full transition-colors shadow-sm border ${
+                    isPrefsOpen
+                      ? "bg-[#c2956e] text-white border-[#c2956e]"
+                      : "bg-white dark:bg-[#1a1a1a] text-[#888] hover:text-[#c2956e] border-[#e0ddd5] dark:border-[#333]"
+                  }`}
+                >
+                  <SlidersHorizontal size={16} />
+                </button>
+                {isPrefsOpen && renderPrefsPopover()}
+              </div>
+
+              <div className="relative" ref={mobileSearchRef}>
+                <button
+                  onClick={() => {
+                    setIsPrefsOpen(false);
+                    setIsDatePickerOpen(false);
+                    setIsSearchOpen(!isSearchOpen);
+                  }}
+                  className={`w-10 h-10 flex items-center justify-center rounded-full transition-colors shadow-sm border ${
+                    isSearchOpen
+                      ? "bg-[#c2956e] text-white border-[#c2956e]"
+                      : "bg-white dark:bg-[#1a1a1a] text-[#888] hover:text-[#c2956e] border-[#e0ddd5] dark:border-[#333]"
+                  }`}
+                >
+                  <Search size={16} />
+                </button>
+
+                {isSearchOpen && (
+                  <div className="absolute top-[calc(100%+8px)] right-0 w-[280px] bg-white dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[1.5rem] shadow-xl z-[100] p-4 animate-fade-up">
+                    <div className="relative w-full mb-3">
+                      <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-[#b0ad9a]" size={16} />
+                      <input
+                        autoFocus
+                        value={searchInput}
+                        onChange={(e) => setSearchInput(e.target.value)}
+                        placeholder="Search events..."
+                        spellCheck={false}
+                        className="w-full bg-[#f7f5f0] dark:bg-[#252525] border border-[#e0ddd5] dark:border-[#444] rounded-xl pl-11 pr-4 py-3 outline-none focus:border-[#c2956e] text-sm text-[#3d3b33] dark:text-[#f0f0f0] transition-all shadow-sm"
+                      />
+                    </div>
+                    <div className="max-h-[300px] overflow-y-auto no-scrollbar space-y-1">
+                      {searchQuery ? (
+                        searchResults.length > 0 ? (
+                          searchResults.map((e) => (
+                            <div
+                              key={e.id}
+                              onClick={() => handleSearchResultClick(e)}
+                              className="p-3 rounded-xl hover:bg-[#f7f5f0] dark:hover:bg-[#222] cursor-pointer transition-colors border border-transparent hover:border-[#e0ddd5] dark:hover:border-[#333]"
+                            >
+                              <div className="text-sm font-semibold truncate text-[#3d3b33] dark:text-white">
+                                {renderHighlightedText(e.title)}
+                              </div>
+                              <div className="text-[10px] text-[#b0ad9a] mt-1">
+                                {format(new Date(e.start_time), "MMM d, yyyy • h:mm a")}
+                              </div>
                             </div>
-                            <div className="text-[10px] text-[#b0ad9a] mt-1">
-                              {format(new Date(e.start_time), "MMM d, yyyy • h:mm a")}
-                            </div>
-                          </div>
-                        ))
+                          ))
+                        ) : (
+                          <div className="text-center py-4 text-xs italic text-[#b0ad9a]">No events found.</div>
+                        )
                       ) : (
-                        <div className="text-center py-4 text-xs italic text-[#b0ad9a]">No events found.</div>
-                      )
-                    ) : (
-                      <div className="text-center py-4 text-xs italic text-[#b0ad9a]">Type to search...</div>
-                    )}
+                        <div className="text-center py-4 text-xs italic text-[#b0ad9a]">Type to search...</div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
 
@@ -1047,9 +1238,34 @@ export default function CalendarPage() {
                 <AlertCircle size={18} />
               </button>
             )}
+
+            <div className="hidden lg:block relative shrink-0 h-10" ref={desktopPrefsRef}>
+              <button
+                type="button"
+                aria-label="Calendar display settings"
+                onClick={() => {
+                  setIsSearchOpen(false);
+                  setIsDatePickerOpen(false);
+                  setIsPrefsOpen((prev) => !prev);
+                }}
+                className={`h-full aspect-square rounded-full border transition-colors shadow-sm flex items-center justify-center ${
+                  isPrefsOpen
+                    ? "bg-[#c2956e] border-[#c2956e] text-white"
+                    : "bg-white dark:bg-[#1a1a1a] border-[#e0ddd5] dark:border-[#333] text-[#888] hover:text-[#c2956e]"
+                }`}
+              >
+                <SlidersHorizontal size={16} />
+              </button>
+              {isPrefsOpen && renderPrefsPopover()}
+            </div>
+
             <div className="hidden lg:block relative shrink-0 h-10" ref={desktopSearchRef}>
               <button
-                onClick={() => setIsSearchOpen(!isSearchOpen)}
+                onClick={() => {
+                  setIsPrefsOpen(false);
+                  setIsDatePickerOpen(false);
+                  setIsSearchOpen(!isSearchOpen);
+                }}
                 className={`h-full aspect-square rounded-full border transition-colors shadow-sm flex items-center justify-center ${
                   isSearchOpen
                     ? "bg-[#c2956e] border-[#c2956e] text-white"
@@ -1136,7 +1352,7 @@ export default function CalendarPage() {
                         : "text-[#888] dark:text-[#7a7a7a] lg:hover:text-[#3d3b33] lg:dark:hover:text-white"
                     }`}
                   >
-                    {v === "2-day" ? "2D" : v}
+                    {v === "2-day" ? `${effectiveMultiDayCount}D` : v}
                   </button>
                 ))}
               </div>
@@ -1157,12 +1373,16 @@ export default function CalendarPage() {
               currentDate={referenceDate}
               events={visibleEvents}
               onEventClick={openEditModal}
-              onDayClick={(d) => setReferenceDate(startOfDay(d))}
+              onDayClick={(d) => {
+                setTargetScrollTime(null);
+                setReferenceDate(startOfDay(d));
+              }}
               onEventMove={handleEventMove}
               eventColors={EVENT_COLORS}
               selectedDate={referenceDate}
               isMobile={isMobile}
               openAddModal={openAddModal}
+              weekStartsOn={weekStartsOn}
             />
           )}
           {calendarView === "week" && (
@@ -1187,7 +1407,7 @@ export default function CalendarPage() {
               onTimeRangeSelected={openAddModal}
               onEventMove={handleEventMove}
               eventColors={EVENT_COLORS}
-              daysCount={2}
+              daysCount={effectiveMultiDayCount}
               scrollToNowTrigger={scrollToNowTrigger}
             />
           )}

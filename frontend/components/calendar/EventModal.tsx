@@ -2,7 +2,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo } from "react";
-import { addDays, format, isToday, startOfDay, endOfDay } from "date-fns";
+import { addDays, differenceInCalendarDays, format, isToday, startOfDay, endOfDay } from "date-fns";
 import {
   X,
   Calendar as CalendarIcon,
@@ -19,7 +19,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { CalendarEvent } from "@/types/app.types";
-import { getAllDayDateRange } from "@/lib/calendarTime";
+import { getAllDayDateRange, getVisualEventEnd } from "@/lib/calendarTime";
 import {
   expandRecurringEvents,
   fetchCalendarEventsForRange,
@@ -47,6 +47,30 @@ interface Props {
   showDayPreview?: boolean;
   seedEvents?: CalendarEvent[];
 }
+
+interface SavedTimedRange {
+  startHours: number;
+  startMinutes: number;
+  startSeconds: number;
+  startMs: number;
+  endDayOffset: number;
+  endHours: number;
+  endMinutes: number;
+  endSeconds: number;
+  endMs: number;
+}
+
+const snapshotTimedRange = (start: Date, end: Date): SavedTimedRange => ({
+  startHours: start.getHours(),
+  startMinutes: start.getMinutes(),
+  startSeconds: start.getSeconds(),
+  startMs: start.getMilliseconds(),
+  endDayOffset: Math.max(0, differenceInCalendarDays(startOfDay(end), startOfDay(start))),
+  endHours: end.getHours(),
+  endMinutes: end.getMinutes(),
+  endSeconds: end.getSeconds(),
+  endMs: end.getMilliseconds(),
+});
 
 const PREVIEW_EVENT_COLORS: Record<string, string> = {
   amber: "bg-[#c2956e]/20 dark:bg-[#c2956e]/20 text-[#9e7653] dark:text-[#d1a784] border-[#c2956e]/30",
@@ -189,6 +213,9 @@ export default function EventModal({
   } | null>(null);
   const [previewScrollKey, setPreviewScrollKey] = useState(0);
 
+  // Remember the last timed range so accidentally toggling all-day on and off restores exact times
+  const savedTimedRangeRef = useRef<SavedTimedRange | null>(null);
+
   // Track baseline timestamps/repeat pattern so Escape detects drags & edits reliably
   const initialSnapshotRef = useRef<{
     startMs: number;
@@ -212,6 +239,7 @@ export default function EventModal({
       setShowRecommendations(false);
       setLiveDraftGesture(null);
       setMobileTab("details");
+      savedTimedRangeRef.current = null;
     }
     return () => {
       document.body.style.overflow = "";
@@ -431,9 +459,11 @@ export default function EventModal({
           const { startDay, endDay } = getAllDayDateRange(initialEvent.start_time, initialEvent.end_time);
           initStart = startDay;
           initEnd = endOfDay(endDay);
+          savedTimedRangeRef.current = null;
         } else {
           initStart = new Date(initialEvent.start_time);
           initEnd = new Date(initialEvent.end_time);
+          savedTimedRangeRef.current = snapshotTimedRange(initStart, initEnd);
         }
         setStartTime(initStart);
         setEndTime(initEnd);
@@ -519,6 +549,7 @@ export default function EventModal({
           setCustomDays([initStart.getDay()]);
         }
 
+        savedTimedRangeRef.current = snapshotTimedRange(initStart, initEnd);
         setStartTime(initStart);
         setEndTime(initEnd);
         initialSnapshotRef.current = {
@@ -704,21 +735,37 @@ export default function EventModal({
   const handleToggleAllDay = () => {
     if (isReadOnly) return;
     const nextAllDay = !isAllDay;
-    setIsAllDay(nextAllDay);
 
     if (nextAllDay) {
+      savedTimedRangeRef.current = snapshotTimedRange(startTime, endTime);
+      const visualEnd = getVisualEventEnd(startTime, endTime, false);
       const s = new Date(startTime);
       s.setHours(0, 0, 0, 0);
-      const e = new Date(startTime);
+      const e = new Date(visualEnd);
       e.setHours(23, 59, 59, 999);
+      setIsAllDay(true);
       setStartTime(s);
       setEndTime(e);
     } else {
+      const saved = savedTimedRangeRef.current;
       const s = new Date(startTime);
-      const nextHour = Math.min(22, new Date().getHours() + 1);
-      s.setHours(nextHour, 0, 0, 0);
-      const e = new Date(s);
-      e.setHours(s.getHours() + 1, 0, 0, 0);
+      let e: Date;
+
+      if (saved) {
+        s.setHours(saved.startHours, saved.startMinutes, saved.startSeconds, saved.startMs);
+        e = addDays(startOfDay(s), saved.endDayOffset);
+        e.setHours(saved.endHours, saved.endMinutes, saved.endSeconds, saved.endMs);
+        if (e <= s) {
+          e = new Date(s.getTime() + 60 * 60000);
+        }
+      } else {
+        const nextHour = Math.min(22, new Date().getHours() + 1);
+        s.setHours(nextHour, 0, 0, 0);
+        e = new Date(s);
+        e.setHours(s.getHours() + 1, 0, 0, 0);
+      }
+
+      setIsAllDay(false);
       setStartTime(s);
       setEndTime(e);
       setPreviewScrollKey((k) => k + 1);
@@ -739,12 +786,10 @@ export default function EventModal({
       setEndTime(e);
     } else {
       const diff = endTime.getTime() - startTime.getTime();
+      const nextEnd = diff > 0 ? new Date(newStart.getTime() + diff) : new Date(newStart.getTime() + 60 * 60000);
+      savedTimedRangeRef.current = snapshotTimedRange(newStart, nextEnd);
       setStartTime(newStart);
-      if (diff > 0) {
-        setEndTime(new Date(newStart.getTime() + diff));
-      } else {
-        setEndTime(new Date(newStart.getTime() + 60 * 60000));
-      }
+      setEndTime(nextEnd);
       setPreviewScrollKey((k) => k + 1);
     }
   };
@@ -756,11 +801,17 @@ export default function EventModal({
       e.setHours(23, 59, 59, 999);
       setEndTime(e);
     } else {
+      savedTimedRangeRef.current = snapshotTimedRange(startTime, newEnd);
       setEndTime(newEnd);
     }
   };
 
   const handleDraftChangeFromPreview = (newStart: Date, newEnd: Date, newIsAllDay?: boolean) => {
+    if (newIsAllDay === true && !isAllDay) {
+      savedTimedRangeRef.current = snapshotTimedRange(startTime, endTime);
+    } else if (newIsAllDay === false || (newIsAllDay === undefined && !isAllDay)) {
+      savedTimedRangeRef.current = snapshotTimedRange(newStart, newEnd);
+    }
     setStartTime(newStart);
     setEndTime(newEnd);
     if (newIsAllDay !== undefined) {
@@ -798,6 +849,9 @@ export default function EventModal({
       const newStart = new Date(startTime);
 
       if (rec.is_all_day) {
+        if (!isAllDay) {
+          savedTimedRangeRef.current = snapshotTimedRange(startTime, endTime);
+        }
         newStart.setHours(0, 0, 0, 0);
         const newEnd = new Date(newStart);
         newEnd.setHours(23, 59, 59, 999);
@@ -808,6 +862,7 @@ export default function EventModal({
         const diff = recEnd.getTime() - recStart.getTime();
         const safeDiff = diff > 0 ? diff : 60 * 60000;
         const newEnd = new Date(newStart.getTime() + safeDiff);
+        savedTimedRangeRef.current = snapshotTimedRange(newStart, newEnd);
         setStartTime(newStart);
         setEndTime(newEnd);
         setPreviewScrollKey((k) => k + 1);
@@ -1061,14 +1116,14 @@ export default function EventModal({
               </div>
             </header>
 
-            {/* Mobile/Tablet segmented switcher for Details vs visual Schedule */}
+            {/* Mobile/Tablet segmented switcher matching the calendar's rounded pill design */}
             {isPreviewEnabled && (
               <div className="lg:hidden px-4 py-2.5 bg-[#f7f5f0] dark:bg-[#1a1a1a] border-b border-[#e0ddd5] dark:border-[#2a2a2a] shrink-0">
-                <div className="flex bg-[#ebe8e2]/65 dark:bg-[#252525] p-1 rounded-xl border border-[#e0ddd5] dark:border-[#333]">
+                <div className="flex bg-[#ebe8e2]/65 dark:bg-[#252525] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333] shadow-inner">
                   <button
                     type="button"
                     onClick={() => setMobileTab("details")}
-                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all ${
                       mobileTab === "details"
                         ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
                         : "text-[#888]"
@@ -1083,7 +1138,7 @@ export default function EventModal({
                       setMobileTab("schedule");
                       setPreviewScrollKey((k) => k + 1);
                     }}
-                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all ${
                       mobileTab === "schedule"
                         ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
                         : "text-[#888]"
@@ -1244,7 +1299,7 @@ export default function EventModal({
                       setMobileTab("schedule");
                       setPreviewScrollKey((k) => k + 1);
                     }}
-                    className={`lg:hidden w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-left transition-colors ${
+                    className={`lg:hidden w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl border text-left transition-colors ${
                       !draftCheckAllDay && conflictingEvents.length > 0 && firstConflict
                         ? "bg-amber-50/90 dark:bg-amber-900/25 border-amber-300/70 dark:border-amber-700/60 text-amber-800 dark:text-amber-200"
                         : "bg-white dark:bg-[#252525] border-[#e0ddd5] dark:border-[#333] text-[#4e7354] dark:text-[#9ad0a2]"

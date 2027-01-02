@@ -17,6 +17,12 @@ import {
   isToday,
 } from "date-fns";
 import { ChevronLeft, ChevronRight, Calendar as CalIcon, Clock, X } from "lucide-react";
+import { useUiStore } from "@/store/uiStore";
+import {
+  WEEKDAY_NARROW_LABELS,
+  getMonthGridOffset,
+  getOrderedWeekdayLabels,
+} from "@/lib/calendarTime";
 
 interface Props {
   value: Date;
@@ -112,6 +118,8 @@ export default function CustomDateTimePicker({
   align = "right",
   showDurationChips = false,
 }: Props) {
+  const weekStartsOn = useUiStore((state) => state.weekStartsOn);
+
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [monthCursor, setMonthCursor] = useState(new Date(value));
   const [timeInput, setTimeInput] = useState(() => formatInputTime12(value));
@@ -232,8 +240,13 @@ export default function CustomDateTimePicker({
     start: startOfMonth(monthCursor),
     end: endOfMonth(monthCursor),
   });
-  const startOffset = days[0].getDay();
+  const startOffset = getMonthGridOffset(
+    monthCursor.getFullYear(),
+    monthCursor.getMonth(),
+    weekStartsOn
+  );
   const calendarGrid = Array.from({ length: startOffset }, () => null).concat(days as any[]);
+  const orderedWeekdays = getOrderedWeekdayLabels(WEEKDAY_NARROW_LABELS, weekStartsOn);
 
   const handleDaySelect = (day: Date) => {
     const newDate = new Date(value);
@@ -295,7 +308,7 @@ export default function CustomDateTimePicker({
       </div>
 
       <div className="grid grid-cols-7 gap-1 text-center">
-        {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => (
+        {orderedWeekdays.map((d, i) => (
           <span key={i} className="text-[9px] font-bold text-[#b0ad9a]">
             {d}
           </span>
@@ -477,13 +490,13 @@ export default function CustomDateTimePicker({
           >
             <div className="flex items-center justify-between gap-2">
               {!isAllDay ? (
-                <div className="flex flex-1 bg-[#ebe8e2]/60 dark:bg-[#252525] p-1 rounded-xl border border-[#e0ddd5] dark:border-[#333]">
+                <div className="flex flex-1 bg-[#ebe8e2]/60 dark:bg-[#252525] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333]">
                   {(["date", "time"] as const).map((tab) => (
                     <button
                       key={tab}
                       type="button"
                       onClick={() => setActivePanel(tab)}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${
+                      className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all ${
                         activePanel === tab
                           ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
                           : "text-[#888]"

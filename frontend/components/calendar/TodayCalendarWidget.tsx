@@ -225,19 +225,26 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
         const container = scrollRef.current;
         const now = new Date();
 
-        const firstFutureIndex = filteredEvents.findIndex((e) => {
-          const { startDay } = getEventLocalDayRange(e);
-          const evStart = e.is_all_day ? startDay : new Date(e.start_time);
-          return evStart > now;
-        });
+        // Skip all-day items when timed events exist so we still scroll down to what's active or next
+        let firstActiveOrUpcomingIndex = filteredEvents.findIndex(
+          (e) => !e.is_all_day && new Date(e.end_time) > now
+        );
+        if (firstActiveOrUpcomingIndex === -1 && !filteredEvents.some((e) => !e.is_all_day)) {
+          firstActiveOrUpcomingIndex = filteredEvents.findIndex((e) => {
+            const { endDay } = getEventLocalDayRange(e);
+            return endOfDay(endDay) > now;
+          });
+        }
 
-        if (firstFutureIndex !== -1) {
+        if (firstActiveOrUpcomingIndex !== -1) {
           const eventNodes = container.querySelectorAll(".event-card");
-          if (eventNodes[firstFutureIndex]) {
-            const targetEl = eventNodes[firstFutureIndex] as HTMLElement;
-            const offsetTop = targetEl.offsetTop - 16;
-            container.scrollTo({ top: Math.max(0, offsetTop), behavior: "smooth" });
+          let offsetTop = 0;
+          if (firstActiveOrUpcomingIndex > 0 && eventNodes[firstActiveOrUpcomingIndex - 1]) {
+            // Leave the bottom half of the last past event peeking above so earlier items stay noticeable
+            const prevEl = eventNodes[firstActiveOrUpcomingIndex - 1] as HTMLElement;
+            offsetTop = prevEl.offsetTop + prevEl.offsetHeight / 2;
           }
+          container.scrollTo({ top: Math.max(0, offsetTop), behavior: "smooth" });
         } else {
           container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
         }

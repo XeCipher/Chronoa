@@ -9,6 +9,11 @@ import { supabase } from "@/lib/supabase";
 import { parseICS, exportICS } from "@/lib/icsParser";
 import { CalendarSource, CalendarEvent } from "@/types/app.types";
 import { HOME_CLOCK_STYLES, HomeClockStyle, isValidHomeClockStyle } from "@/lib/clockStyles";
+import {
+  WEEKDAY_FULL_LABELS,
+  WEEKDAY_SHORT_LABELS,
+  type WeekStartDay,
+} from "@/lib/calendarTime";
 import { clearTaskStorageCaches, resetAllTaskSyncStores } from "@/lib/taskSync";
 import CenterClock from "@/components/home/CenterClock";
 import SceneryBackground from "@/components/home/SceneryBackground";
@@ -101,6 +106,8 @@ const CALENDAR_COLORS = [
   { id: "sage", bg: "bg-[#7ca982]" },
 ];
 
+const MULTI_DAY_OPTIONS = [2, 3, 4, 5, 6, 7] as const;
+
 const readCachedString = (key: string, fallback = "") => {
   if (typeof window === "undefined") return fallback;
   try {
@@ -137,6 +144,10 @@ export default function SettingsPage() {
     setShowHome24Hour,
     homeClockStyle,
     setHomeClockStyle,
+    multiDayCount,
+    setMultiDayCount,
+    weekStartsOn,
+    setWeekStartsOn,
     showConfirmDialog,
     setLastVisitedPage,
   } = useUiStore();
@@ -437,7 +448,10 @@ export default function SettingsPage() {
         .from("profiles")
         .update({ [key]: value })
         .eq("id", activeUserId);
-      if (error) console.error(`Failed to update ${key}:`, error);
+      // Skip noise if optional columns (week_starts_on / multi_day_count) aren't migrated yet
+      if (error && error.code !== "PGRST204" && error.code !== "42703") {
+        console.error(`Failed to update ${key}:`, error);
+      }
     }
   };
 
@@ -1109,7 +1123,34 @@ export default function SettingsPage() {
     },
     {
       id: "calendars",
-      keys: ["calendar", "integration", "import", "export", "google", "apple", "link", "sync", "ics", "f1", "schedule", "sports"],
+      keys: [
+        "calendar",
+        "integration",
+        "import",
+        "export",
+        "google",
+        "apple",
+        "link",
+        "sync",
+        "ics",
+        "f1",
+        "schedule",
+        "sports",
+        "display",
+        "week",
+        "start",
+        "sunday",
+        "monday",
+        "saturday",
+        "multi-day",
+        "days",
+        "2d",
+        "3d",
+        "4d",
+        "5d",
+        "6d",
+        "7d",
+      ],
       className: "flex flex-col",
       render: () => (
         <section className="space-y-6">
@@ -1125,7 +1166,10 @@ export default function SettingsPage() {
                 </h3>
               </div>
               <p className="text-xs text-[#b0ad9a] dark:text-[#7a7a7a]">
-                <HighlightText text="Connect Apple/Google or subscribe to holidays and work schedules." query={searchQuery} />
+                <HighlightText
+                  text="Customize display preferences, connect Apple/Google, or subscribe to schedules."
+                  query={searchQuery}
+                />
               </p>
             </div>
             <button className="p-2 text-[#888] md:hover:bg-[#f0ede8] md:dark:hover:bg-[#2a2a2a] rounded-xl transition-colors">
@@ -1134,7 +1178,94 @@ export default function SettingsPage() {
           </div>
 
           {isCalendarExpanded && (
-            <div className="space-y-4 animate-fade-in border-t border-[#e0ddd5] dark:border-[#2a2a2a] pt-6">
+            <div className="space-y-6 animate-fade-in border-t border-[#e0ddd5] dark:border-[#2a2a2a] pt-6">
+              {/* Calendar Display Preferences */}
+              <div className="space-y-5 pb-6 border-b border-[#e0ddd5] dark:border-[#2a2a2a]">
+                <h4 className="text-[11px] font-bold text-[#b0ad9a] dark:text-[#7a7a7a] uppercase tracking-widest pl-1">
+                  <HighlightText text="Calendar Display" query={searchQuery} />
+                </h4>
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[13px] font-medium text-[#3d3b33] dark:text-[#f0f0f0]">
+                      <HighlightText text="Start of Week" query={searchQuery} />
+                    </span>
+                    <span className="text-[11px] font-semibold text-[#c2956e] dark:text-[#d1a784]">
+                      {WEEKDAY_FULL_LABELS[weekStartsOn]}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-7 gap-1 bg-[#ebe8e2]/50 dark:bg-[#222] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333] shadow-inner">
+                    {WEEKDAY_SHORT_LABELS.map((label, dayIdx) => {
+                      const dayValue = dayIdx as WeekStartDay;
+                      const isActive = weekStartsOn === dayValue;
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => {
+                            setWeekStartsOn(dayValue);
+                            updateRemoteSetting("week_starts_on", dayValue);
+                          }}
+                          className={`py-2 rounded-full text-[9px] sm:text-[10px] font-bold uppercase tracking-wider transition-all ${
+                            isActive
+                              ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
+                              : "text-[#888] md:hover:text-[#3d3b33] md:dark:hover:text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-[#b0ad9a] dark:text-[#7a7a7a] pl-1">
+                    <HighlightText
+                      text="Applies to Week view, Month view, and calendar date pickers."
+                      query={searchQuery}
+                    />
+                  </p>
+                </div>
+
+                {/* Desktop/tablet multi-day customization (phones stay 2D) */}
+                <div className="hidden md:block space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-[13px] font-medium text-[#3d3b33] dark:text-[#f0f0f0]">
+                      <HighlightText text="Multi-Day View" query={searchQuery} />
+                    </span>
+                    <span className="text-[11px] font-semibold text-[#c2956e] dark:text-[#d1a784]">
+                      {multiDayCount} Days
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-6 gap-1 bg-[#ebe8e2]/50 dark:bg-[#222] p-1 rounded-full border border-[#e0ddd5] dark:border-[#333] shadow-inner">
+                    {MULTI_DAY_OPTIONS.map((count) => {
+                      const isActive = multiDayCount === count;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          onClick={() => {
+                            setMultiDayCount(count);
+                            updateRemoteSetting("multi_day_count", count);
+                          }}
+                          className={`py-2 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all ${
+                            isActive
+                              ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
+                              : "text-[#888] md:hover:text-[#3d3b33] md:dark:hover:text-white"
+                          }`}
+                        >
+                          {count}D
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-[#b0ad9a] dark:text-[#7a7a7a] pl-1">
+                    <HighlightText
+                      text="Choose how many days the desktop multi-day view shows (mobile uses 2D)."
+                      query={searchQuery}
+                    />
+                  </p>
+                </div>
+              </div>
+
               {calSources.length > 0 && (
                 <div className="flex flex-col gap-3">
                   {calSources.map((source) => (

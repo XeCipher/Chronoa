@@ -55,6 +55,8 @@ const MIN_DURATION_MINUTES = 15;
 const MINUTES_IN_DAY = 1440;
 const DRAG_THRESHOLD_PX = 5;
 const TOUCH_LONG_PRESS_MS = 240;
+// Keep the current-time line near the top so most of the viewport shows upcoming events
+const NOW_VIEWPORT_RATIO = 0.16;
 
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
@@ -272,6 +274,7 @@ export default function TimeGridCalendar({
   const gridBodyRef = useRef<HTMLDivElement>(null);
   const allDayRowRef = useRef<HTMLDivElement>(null);
   const hasInitialScrolledRef = useRef(false);
+  const lastHandledNowTriggerRef = useRef<number>(scrollToNowTrigger ?? 0);
   const suppressClickUntilRef = useRef(0);
 
   const [now, setNow] = useState(() => new Date());
@@ -315,25 +318,29 @@ export default function TimeGridCalendar({
   }, []);
 
   // Scroll to target time on mount or explicit trigger (wait until container is actually visible)
-  const scrollToTime = useCallback((date: Date, mode: "auto" | "smooth", durationMs = 450) => {
-    const scroller = scrollRef.current;
-    if (!scroller || scroller.clientHeight <= 0) return false;
-    const mins = date.getHours() * 60 + date.getMinutes();
-    const target = clamp(mins * PX_PER_MINUTE - scroller.clientHeight / 2, 0, TOTAL_GRID_HEIGHT);
-    if (mode === "auto") {
-      scroller.scrollTop = target;
-    } else {
-      smoothScrollTo(scroller, target, durationMs);
-    }
-    return true;
-  }, []);
+  const scrollToTime = useCallback(
+    (date: Date, mode: "auto" | "smooth", durationMs = 450, viewportRatio = NOW_VIEWPORT_RATIO) => {
+      const scroller = scrollRef.current;
+      if (!scroller || scroller.clientHeight <= 0) return false;
+      const mins = date.getHours() * 60 + date.getMinutes();
+      const maxScroll = Math.max(0, TOTAL_GRID_HEIGHT - scroller.clientHeight);
+      const target = clamp(mins * PX_PER_MINUTE - scroller.clientHeight * viewportRatio, 0, maxScroll);
+      if (mode === "auto") {
+        scroller.scrollTop = target;
+      } else {
+        smoothScrollTo(scroller, target, durationMs);
+      }
+      return true;
+    },
+    []
+  );
 
   useEffect(() => {
     if (!scrollRef.current) return;
     if (scrollTriggerKey !== undefined) {
       if (targetScrollTime) {
         const mode = hasInitialScrolledRef.current ? scrollBehavior : "auto";
-        if (scrollToTime(new Date(targetScrollTime), mode, 380)) {
+        if (scrollToTime(new Date(targetScrollTime), mode, 380, 0.5)) {
           hasInitialScrolledRef.current = true;
         }
       }
@@ -342,22 +349,23 @@ export default function TimeGridCalendar({
 
     if (targetScrollTime) {
       const mode = hasInitialScrolledRef.current ? "smooth" : "auto";
-      if (scrollToTime(new Date(targetScrollTime), mode, 900)) {
+      if (scrollToTime(new Date(targetScrollTime), mode, 900, 0.5)) {
         hasInitialScrolledRef.current = true;
       }
       return;
     }
 
     if (!hasInitialScrolledRef.current) {
-      if (scrollToTime(new Date(), "auto")) {
+      if (scrollToTime(new Date(), "auto", 450, NOW_VIEWPORT_RATIO)) {
         hasInitialScrolledRef.current = true;
       }
     }
   }, [targetScrollTime, scrollBehavior, scrollTriggerKey, scrollToTime]);
 
   useEffect(() => {
-    if (scrollToNowTrigger && scrollToNowTrigger > 0) {
-      scrollToTime(new Date(), "smooth", 450);
+    if (scrollToNowTrigger && scrollToNowTrigger > 0 && scrollToNowTrigger !== lastHandledNowTriggerRef.current) {
+      lastHandledNowTriggerRef.current = scrollToNowTrigger;
+      scrollToTime(new Date(), "smooth", 450, NOW_VIEWPORT_RATIO);
     }
   }, [scrollToNowTrigger, scrollToTime]);
 
