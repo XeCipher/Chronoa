@@ -32,8 +32,6 @@ import {
   ChevronUp,
   GripVertical,
   Check,
-  CloudOff,
-  RefreshCw,
 } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 
@@ -184,7 +182,6 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
 
   const tasks = snapshot.tasks;
   const isLoading = snapshot.isLoading;
-  const syncStatus = snapshot.syncStatus;
 
   const {
     taskArchiveDelay,
@@ -1219,32 +1216,6 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
     return "Clear Space";
   };
 
-  const renderSyncIndicator = () => {
-    if (syncStatus === "idle") return null;
-
-    if (syncStatus === "syncing") {
-      return (
-        <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#b0ad9a] dark:text-[#7a7a7a] animate-fade-in">
-          <RefreshCw size={10} className="animate-spin text-[#c2956e] dark:text-[#d1a784]" />
-          Syncing
-        </span>
-      );
-    }
-
-    return (
-      <button
-        type="button"
-        onClick={() => flushTaskStore(type)}
-        className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#c2956e] dark:text-[#d1a784] hover:opacity-80 transition-opacity animate-fade-in cursor-pointer"
-        data-tooltip-id="task-tooltip"
-        data-tooltip-content="Changes are saved locally. Click to retry sync."
-      >
-        <CloudOff size={11} />
-        Saved locally · Retry
-      </button>
-    );
-  };
-
   const renderContent = () => {
     return (
       <div
@@ -1422,24 +1393,17 @@ export default function TaskSection({ type, title, viewMode = "focus", searchQue
             )}
           </div>
 
-          {((viewMode === "focus" && type === "routine" && totalTasksCount > 0) || syncStatus !== "idle") && (
-            <div className="flex items-center justify-between gap-3 flex-wrap mt-0.5">
-              {viewMode === "focus" && type === "routine" && totalTasksCount > 0 ? (
-                <div className="flex items-center gap-2">
-                  <div className="w-24 md:w-28 h-[3px] bg-[#ebe8e2] dark:bg-[#333] rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-[#7ca982] dark:bg-[#6a9a70] rounded-full transition-all duration-500"
-                      style={{ width: `${progressPercent}%` }}
-                    />
-                  </div>
-                  <span className="text-[11px] text-[#b0ad9a] dark:text-[#7a7a7a] tracking-wide">
-                    {progressPercent}%
-                  </span>
-                </div>
-              ) : (
-                <span />
-              )}
-              {renderSyncIndicator()}
+          {viewMode === "focus" && type === "routine" && totalTasksCount > 0 && (
+            <div className="flex items-center gap-2 mt-0.5">
+              <div className="w-24 md:w-28 h-[3px] bg-[#ebe8e2] dark:bg-[#333] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#7ca982] dark:bg-[#6a9a70] rounded-full transition-all duration-500"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+              <span className="text-[11px] text-[#b0ad9a] dark:text-[#7a7a7a] tracking-wide">
+                {progressPercent}%
+              </span>
             </div>
           )}
         </div>

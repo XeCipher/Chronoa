@@ -1,7 +1,7 @@
 // frontend/components/calendar/MonthView.tsx
 "use client";
 
-import { useMemo, useEffect, useState, useRef } from "react";
+import { useMemo, useEffect, useState, useRef, useCallback } from "react";
 import {
   startOfMonth,
   endOfMonth,
@@ -26,6 +26,7 @@ import {
   getOrderedWeekdayLabels,
   type WeekStartDay,
 } from "@/lib/calendarTime";
+import { getEventDisplayBounds, useScheduleClock } from "@/lib/useScheduleClock";
 import { MapPin, Video } from "lucide-react";
 
 interface Props {
@@ -154,40 +155,50 @@ export default function MonthView({
     return () => observer.disconnect();
   }, [rowsCount]);
 
-  const getEventsForDay = (date: Date) => {
-    const dStr = format(date, "yyyy-MM-dd");
-    return events
-      .filter((e) => {
-        const { startStr, endStr } = getEventLocalDayRange(e);
-        return dStr >= startStr && dStr <= endStr;
-      })
-      .sort((a, b) => {
-        const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
-        const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
-        return aStart - bStart;
-      });
-  };
+  const getEventsForDay = useCallback(
+    (date: Date) => {
+      const dStr = format(date, "yyyy-MM-dd");
+      return events
+        .filter((e) => {
+          const { startStr, endStr } = getEventLocalDayRange(e);
+          return dStr >= startStr && dStr <= endStr;
+        })
+        .sort((a, b) => {
+          const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
+          const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
+          return aStart - bStart;
+        });
+    },
+    [events]
+  );
 
-  const selectedDayEvents = getEventsForDay(selectedDate);
+  const selectedDayEvents = useMemo(
+    () => getEventsForDay(selectedDate),
+    [getEventsForDay, selectedDate]
+  );
+
+  const nowMs = useScheduleClock(selectedDayEvents);
+  const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
+  const isSelectedToday = isSameDay(selectedDate, nowDate);
+
+  const firstActiveOrUpcomingIndex = useMemo(() => {
+    if (!isSelectedToday) return -1;
+    // Skip all-day items when timed events exist so we still scroll down to what's up next
+    const timedIdx = selectedDayEvents.findIndex(
+      (e) => !e.is_all_day && getEventDisplayBounds(e).endMs > nowMs
+    );
+    if (timedIdx !== -1 || selectedDayEvents.some((e) => !e.is_all_day)) {
+      return timedIdx;
+    }
+    return selectedDayEvents.findIndex((e) => getEventDisplayBounds(e).endMs > nowMs);
+  }, [selectedDayEvents, isSelectedToday, nowMs]);
 
   useEffect(() => {
-    if (isUserScrolling || !isToday(selectedDate)) return;
+    if (isUserScrolling || !isSelectedToday) return;
 
     const timer = setTimeout(() => {
       if (selectedDayEvents.length > 0 && rightPanelScrollRef.current) {
         const container = rightPanelScrollRef.current;
-        const now = new Date();
-
-        // Skip all-day items when timed events exist so we still scroll down to what's up next
-        let firstActiveOrUpcomingIndex = selectedDayEvents.findIndex(
-          (e) => !e.is_all_day && new Date(e.end_time) > now
-        );
-        if (firstActiveOrUpcomingIndex === -1 && !selectedDayEvents.some((e) => !e.is_all_day)) {
-          firstActiveOrUpcomingIndex = selectedDayEvents.findIndex((e) => {
-            const { endDay } = getEventLocalDayRange(e);
-            return endOfDay(endDay) > now;
-          });
-        }
 
         if (firstActiveOrUpcomingIndex !== -1) {
           const eventNodes = container.querySelectorAll(".month-event-card");
@@ -205,7 +216,7 @@ export default function MonthView({
     }, 100);
 
     return () => clearTimeout(timer);
-  }, [selectedDate, selectedDayEvents, isUserScrolling]);
+  }, [selectedDate, selectedDayEvents, isSelectedToday, firstActiveOrUpcomingIndex, isUserScrolling]);
 
   const clearDragState = () => {
     setDragOverDayIdx(null);
@@ -255,7 +266,7 @@ export default function MonthView({
             {days.map((day, i) => {
               const dayEvents = getEventsForDay(day);
               const isCurrMonth = isSameMonth(day, currentDate);
-              const isTodayDate = isToday(day);
+              const isTodayDate = isSameDay(day, nowDate);
               const isSelected = isSameDay(day, selectedDate);
               const isDropActive = dragOverDayIdx === i;
 
@@ -478,12 +489,9 @@ export default function MonthView({
         >
           {selectedDayEvents.length > 0 ? (
             selectedDayEvents.map((e) => {
-              const now = new Date();
-              const { startDay, endDay } = getEventLocalDayRange(e);
-              const evStart = e.is_all_day ? startDay : new Date(e.start_time);
-              const evEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
-              const isPast = isToday(selectedDate) && evEnd < now;
-              const isHappeningNow = isToday(selectedDate) && evStart <= now && evEnd >= now;
+              const { startMs: evStartMs, endMs: evEndMs } = getEventDisplayBounds(e);
+              const isPast = isSelectedToday && evEndMs <= nowMs;
+              const isHappeningNow = isSelectedToday && evStartMs <= nowMs && nowMs < evEndMs;
 
               const activeBorder = isHappeningNow
                 ? "ring-1 ring-offset-1 ring-offset-transparent ring-[#c2956e] dark:ring-[#b0855f]"

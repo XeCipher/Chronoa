@@ -6,6 +6,7 @@ import { supabase } from "@/lib/supabase";
 import { CalendarEvent } from "@/types/app.types";
 import { format, startOfDay, endOfDay } from "date-fns";
 import { getEventLocalDayRange } from "@/lib/calendarTime";
+import { getEventDisplayBounds, useScheduleClock } from "@/lib/useScheduleClock";
 import { Calendar as CalendarIcon, ChevronDown, ChevronUp, Video } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 import EventModal from "./EventModal";
@@ -42,6 +43,7 @@ const escapeRegExp = (string: string) => string.replace(/[.*+?^${}()|[\]\\]/g, "
 export default function TodayCalendarWidget({ variant, searchQuery = "", className = "" }: Props) {
   const [rawEvents, setRawEvents] = useState<CalendarEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [todayKey, setTodayKey] = useState(() => format(new Date(), "yyyy-MM-dd"));
   const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [defaultModalTitle, setDefaultModalTitle] = useState("");
@@ -194,7 +196,8 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
   }, []);
 
   const events = useMemo(() => {
-    const today = new Date();
+    const [y, m, d] = todayKey.split("-").map(Number);
+    const today = new Date(y, m - 1, d);
     const start = startOfDay(today);
     const end = endOfDay(today);
 
@@ -203,17 +206,40 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
       const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
       return aStart - bStart;
     });
-  }, [rawEvents]);
+  }, [rawEvents, todayKey]);
 
-  const filteredEvents = events.filter((e) => {
-    if (!searchQuery) return true;
+  const nowMs = useScheduleClock(events);
+  const currentTodayKey = format(new Date(nowMs), "yyyy-MM-dd");
+
+  // Roll recurring expansions and today's fetch over automatically after midnight
+  useEffect(() => {
+    if (currentTodayKey !== todayKey) {
+      setTodayKey(currentTodayKey);
+      void fetchTodayEvents(true);
+    }
+  }, [currentTodayKey, todayKey, fetchTodayEvents]);
+
+  const filteredEvents = useMemo(() => {
+    if (!searchQuery) return events;
     const q = searchQuery.toLowerCase();
-    return (
-      e.title.toLowerCase().includes(q) ||
-      (e.location && e.location.toLowerCase().includes(q)) ||
-      (e.description && e.description.toLowerCase().includes(q))
+    return events.filter(
+      (e) =>
+        e.title.toLowerCase().includes(q) ||
+        (e.location && e.location.toLowerCase().includes(q)) ||
+        (e.description && e.description.toLowerCase().includes(q))
     );
-  });
+  }, [events, searchQuery]);
+
+  const firstActiveOrUpcomingIndex = useMemo(() => {
+    // Skip all-day items when timed events exist so we still scroll down to what's active or next
+    const timedIdx = filteredEvents.findIndex(
+      (e) => !e.is_all_day && getEventDisplayBounds(e).endMs > nowMs
+    );
+    if (timedIdx !== -1 || filteredEvents.some((e) => !e.is_all_day)) {
+      return timedIdx;
+    }
+    return filteredEvents.findIndex((e) => getEventDisplayBounds(e).endMs > nowMs);
+  }, [filteredEvents, nowMs]);
 
   const isCollapsed = variant === "tasks" ? calendarWidgetCollapsed : false;
 
@@ -223,18 +249,6 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     const timer = setTimeout(() => {
       if (!loading && filteredEvents.length > 0 && scrollRef.current && !isCollapsed) {
         const container = scrollRef.current;
-        const now = new Date();
-
-        // Skip all-day items when timed events exist so we still scroll down to what's active or next
-        let firstActiveOrUpcomingIndex = filteredEvents.findIndex(
-          (e) => !e.is_all_day && new Date(e.end_time) > now
-        );
-        if (firstActiveOrUpcomingIndex === -1 && !filteredEvents.some((e) => !e.is_all_day)) {
-          firstActiveOrUpcomingIndex = filteredEvents.findIndex((e) => {
-            const { endDay } = getEventLocalDayRange(e);
-            return endOfDay(endDay) > now;
-          });
-        }
 
         if (firstActiveOrUpcomingIndex !== -1) {
           const eventNodes = container.querySelectorAll(".event-card");
@@ -252,7 +266,7 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     }, 100);
 
     return () => clearTimeout(timer);
-  }, [loading, filteredEvents, isCollapsed, isUserScrolling]);
+  }, [loading, filteredEvents, firstActiveOrUpcomingIndex, isCollapsed, isUserScrolling]);
 
   const renderHighlightedText = (text: string) => {
     if (!searchQuery) return text;
@@ -400,12 +414,9 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
               ) : filteredEvents.length > 0 ? (
                 filteredEvents.map((e) => {
                   const colorClass = EVENT_COLORS[e.color] || EVENT_COLORS["amber"];
-                  const now = new Date();
-                  const { startDay, endDay } = getEventLocalDayRange(e);
-                  const evDisplayStart = e.is_all_day ? startDay : new Date(e.start_time);
-                  const evDisplayEnd = e.is_all_day ? endOfDay(endDay) : new Date(e.end_time);
-                  const isPast = evDisplayEnd < now;
-                  const isHappeningNow = evDisplayStart <= now && evDisplayEnd >= now;
+                  const { startMs: evDisplayStartMs, endMs: evDisplayEndMs } = getEventDisplayBounds(e);
+                  const isPast = evDisplayEndMs <= nowMs;
+                  const isHappeningNow = evDisplayStartMs <= nowMs && nowMs < evDisplayEndMs;
 
                   const timeStr = e.is_all_day
                     ? "All-day"
