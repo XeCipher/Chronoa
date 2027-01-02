@@ -1,7 +1,7 @@
 // frontend/app/(dashboard)/calendar/page.tsx
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { supabase } from "@/lib/supabase";
 import { CalendarEvent } from "@/types/app.types";
 import { useUiStore } from "@/store/uiStore";
@@ -20,6 +20,7 @@ import {
   subYears,
   isSameDay,
   startOfMonth,
+  endOfMonth,
   isToday,
 } from "date-fns";
 
@@ -28,6 +29,20 @@ import WeekView from "@/components/calendar/WeekView";
 import DayView from "@/components/calendar/DayView";
 import EventModal from "@/components/calendar/EventModal";
 import { syncExternalCalendars } from "@/lib/icsParser";
+import {
+  deleteCalendarEvent,
+  expandRecurringEvents,
+  fetchCalendarEventsForRange,
+  formatRepeatRule,
+  getActiveCalendarUserId,
+  getBaseRepeatPattern,
+  getEventOccurrenceDateStr,
+  getLocalDateStr,
+  isVirtualEventId,
+  parseLocalDateStr,
+  parseRepeatRule,
+  saveCalendarEvent,
+} from "@/lib/calendarRecurrence";
 
 const EVENT_COLORS: Record<string, string> = {
   amber: "bg-[#c2956e]/20 dark:bg-[#c2956e]/20 text-[#9e7653] dark:text-[#d1a784] border-[#c2956e]/30",
@@ -36,6 +51,236 @@ const EVENT_COLORS: Record<string, string> = {
   rose: "bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800",
   emerald: "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800",
   sage: "bg-[#7ca982]/20 dark:bg-[#7ca982]/20 text-[#5a8060] dark:text-[#8cbd92] border-[#7ca982]/30",
+};
+
+const CALENDAR_CACHE_KEY = "chronoa_cache_calendar_main";
+
+const applyOptimisticSaveToRaw = (
+  prev: CalendarEvent[],
+  updates: Partial<CalendarEvent>,
+  updateMode: "this" | "future",
+  referenceEvent: CalendarEvent | null | undefined,
+  userId: string
+): CalendarEvent[] => {
+  const nowIso = new Date().toISOString();
+  const basePattern = getBaseRepeatPattern(updates.repeat_pattern);
+  const startDate = updates.start_time ? new Date(updates.start_time) : new Date();
+  const startDateStr = getLocalDateStr(startDate);
+
+  const buildRow = (id: string, seriesId: string | null, repeatPattern: string): CalendarEvent => ({
+    id,
+    user_id: userId,
+    title: updates.title ?? referenceEvent?.title ?? "",
+    description: updates.description !== undefined ? updates.description : referenceEvent?.description ?? null,
+    location: updates.location !== undefined ? updates.location : referenceEvent?.location ?? null,
+    meeting_url: updates.meeting_url !== undefined ? updates.meeting_url : referenceEvent?.meeting_url ?? null,
+    is_all_day: Boolean(updates.is_all_day),
+    start_time: updates.start_time ?? referenceEvent?.start_time ?? nowIso,
+    end_time: updates.end_time ?? referenceEvent?.end_time ?? nowIso,
+    color: updates.color ?? referenceEvent?.color ?? "amber",
+    created_at: referenceEvent?.created_at ?? nowIso,
+    updated_at: nowIso,
+    series_id: seriesId,
+    repeat_pattern: repeatPattern,
+    is_readonly: false,
+  });
+
+  // Read-only source color update
+  if (referenceEvent?.is_readonly) {
+    if (updates.color && referenceEvent.source_id) {
+      return prev.map((e) => (e.source_id === referenceEvent.source_id ? { ...e, color: updates.color! } : e));
+    }
+    return prev;
+  }
+
+  // Brand-new event
+  if (!updates.id) {
+    const isRecurring = basePattern !== "none";
+    const row = buildRow(
+      `tmp_${crypto.randomUUID()}`,
+      isRecurring ? crypto.randomUUID() : null,
+      isRecurring
+        ? formatRepeatRule({ pattern: basePattern, anchorDate: startDateStr, until: null, exdates: [] })
+        : "none"
+    );
+    return [...prev, row];
+  }
+
+  const origSeriesId = referenceEvent?.series_id || updates.series_id || null;
+  if (!origSeriesId) {
+    // Standalone edit or upgrade to recurring
+    const isUpgrading = basePattern !== "none";
+    const nextRepeat = isUpgrading
+      ? formatRepeatRule({ pattern: basePattern, anchorDate: startDateStr, until: null, exdates: [] })
+      : "none";
+    return prev.map((e) =>
+      e.id === updates.id
+        ? {
+            ...e,
+            ...updates,
+            series_id: isUpgrading ? crypto.randomUUID() : null,
+            repeat_pattern: nextRepeat,
+            updated_at: nowIso,
+          }
+        : e
+    );
+  }
+
+  const seriesRows = prev
+    .filter((e) => e.series_id === origSeriesId)
+    .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+
+  if (seriesRows.length === 0) return prev;
+  const earliest = seriesRows[0];
+  const latest = seriesRows[seriesRows.length - 1];
+  const earliestRule = parseRepeatRule(earliest.repeat_pattern);
+  const latestRule = parseRepeatRule(latest.repeat_pattern);
+  const earliestDateStr = earliestRule.anchorDate || getEventOccurrenceDateStr(earliest);
+  const occDateStr = referenceEvent ? getEventOccurrenceDateStr(referenceEvent) : startDateStr;
+
+  if (updateMode === "this") {
+    const isLegacyNonLatest =
+      seriesRows.length > 1 && !isVirtualEventId(updates.id) && updates.id !== latest.id;
+
+    if (isLegacyNonLatest) {
+      return prev.map((e) => {
+        if (e.id === updates.id) {
+          return { ...e, ...updates, series_id: null, repeat_pattern: "none", updated_at: nowIso };
+        }
+        if (e.id === latest.id && !latestRule.anchorDate) {
+          return { ...e, repeat_pattern: formatRepeatRule({ ...latestRule, anchorDate: earliestDateStr }) };
+        }
+        return e;
+      });
+    }
+
+    const nextRule = formatRepeatRule({
+      ...latestRule,
+      anchorDate: latestRule.anchorDate || earliestDateStr,
+      exdates: [...latestRule.exdates, occDateStr],
+    });
+    const overrideRow = buildRow(`tmp_${crypto.randomUUID()}`, null, "none");
+    return [...prev.map((e) => (e.id === latest.id ? { ...e, repeat_pattern: nextRule } : e)), overrideRow];
+  }
+
+  // "All Future Events"
+  const cutoffStr = getLocalDateStr(addDays(parseLocalDateStr(occDateStr), -1));
+  const firstStr = getEventOccurrenceDateStr(earliest);
+
+  if (occDateStr <= firstStr) {
+    const nextRepeat =
+      basePattern === "none"
+        ? "none"
+        : formatRepeatRule({
+            pattern: basePattern,
+            anchorDate: startDateStr,
+            until: null,
+            exdates: [],
+          });
+    return prev
+      .filter((e) => e.series_id !== origSeriesId || e.id === earliest.id)
+      .map((e) =>
+        e.id === earliest.id
+          ? { ...e, ...updates, id: earliest.id, series_id: basePattern === "none" ? null : origSeriesId, repeat_pattern: nextRepeat, updated_at: nowIso }
+          : e
+      );
+  }
+
+  const kept = prev.filter((e) => e.series_id !== origSeriesId || getEventOccurrenceDateStr(e) < occDateStr);
+  const rowsBefore = seriesRows.filter((e) => getEventOccurrenceDateStr(e) < occDateStr);
+  const newTail = rowsBefore[rowsBefore.length - 1];
+
+  const patched = kept.map((e) => {
+    if (newTail && e.id === newTail.id) {
+      const tailRule = parseRepeatRule(e.repeat_pattern);
+      return {
+        ...e,
+        repeat_pattern: formatRepeatRule({
+          pattern: tailRule.pattern !== "none" ? tailRule.pattern : latestRule.pattern,
+          anchorDate: tailRule.anchorDate || earliestDateStr,
+          until: cutoffStr,
+          exdates: latestRule.exdates.filter((d) => d < occDateStr),
+        }),
+      };
+    }
+    return e;
+  });
+
+  const isStillRecurring = basePattern !== "none";
+  const newRow = buildRow(
+    `tmp_${crypto.randomUUID()}`,
+    isStillRecurring ? crypto.randomUUID() : null,
+    isStillRecurring
+      ? formatRepeatRule({ pattern: basePattern, anchorDate: startDateStr, until: null, exdates: [] })
+      : "none"
+  );
+  return [...patched, newRow];
+};
+
+const applyOptimisticDeleteToRaw = (
+  prev: CalendarEvent[],
+  event: CalendarEvent,
+  deleteMode: "this" | "future"
+): CalendarEvent[] => {
+  if (!event.series_id) {
+    return prev.filter((e) => e.id !== event.id);
+  }
+
+  const seriesRows = prev
+    .filter((e) => e.series_id === event.series_id)
+    .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+  if (seriesRows.length === 0) return prev;
+
+  const earliest = seriesRows[0];
+  const latest = seriesRows[seriesRows.length - 1];
+  const earliestRule = parseRepeatRule(earliest.repeat_pattern);
+  const latestRule = parseRepeatRule(latest.repeat_pattern);
+  const earliestDateStr = earliestRule.anchorDate || getEventOccurrenceDateStr(earliest);
+  const occDateStr = getEventOccurrenceDateStr(event);
+
+  if (deleteMode === "this") {
+    const isLegacyNonLatest =
+      seriesRows.length > 1 && !isVirtualEventId(event.id) && event.id !== latest.id;
+
+    if (isLegacyNonLatest) {
+      return prev
+        .filter((e) => e.id !== event.id)
+        .map((e) =>
+          e.id === latest.id && !latestRule.anchorDate
+            ? { ...e, repeat_pattern: formatRepeatRule({ ...latestRule, anchorDate: earliestDateStr }) }
+            : e
+        );
+    }
+
+    const nextRule = formatRepeatRule({
+      ...latestRule,
+      anchorDate: latestRule.anchorDate || earliestDateStr,
+      exdates: [...latestRule.exdates, occDateStr],
+    });
+    return prev.map((e) => (e.id === latest.id ? { ...e, repeat_pattern: nextRule } : e));
+  }
+
+  const cutoffStr = getLocalDateStr(addDays(parseLocalDateStr(occDateStr), -1));
+  const rowsBefore = seriesRows.filter((e) => getEventOccurrenceDateStr(e) < occDateStr);
+  const newTail = rowsBefore[rowsBefore.length - 1];
+
+  return prev
+    .filter((e) => e.series_id !== event.series_id || getEventOccurrenceDateStr(e) < occDateStr)
+    .map((e) => {
+      if (newTail && e.id === newTail.id) {
+        const tailRule = parseRepeatRule(e.repeat_pattern);
+        return {
+          ...e,
+          repeat_pattern: formatRepeatRule({
+            pattern: tailRule.pattern !== "none" ? tailRule.pattern : latestRule.pattern,
+            anchorDate: tailRule.anchorDate || earliestDateStr,
+            until: cutoffStr,
+            exdates: latestRule.exdates.filter((d) => d < occDateStr),
+          }),
+        };
+      }
+      return e;
+    });
 };
 
 export default function CalendarPage() {
@@ -47,10 +292,17 @@ export default function CalendarPage() {
     referenceDateRef.current = referenceDate;
   }, [referenceDate]);
 
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
+  const [rawEvents, setRawEvents] = useState<CalendarEvent[]>([]);
+  const rawEventsRef = useRef<CalendarEvent[]>([]);
+  rawEventsRef.current = rawEvents;
+
   const [syncErrors, setSyncErrors] = useState<string[]>([]);
   const [isSyncErrorModalOpen, setIsSyncErrorModalOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+
+  // Sync race guards so slow polls never overwrite optimistic edits/drags/deletes
+  const mutationInFlightRef = useRef(0);
+  const lastMutationAtRef = useRef(0);
+  const fetchSeqRef = useRef(0);
 
   // Search States
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -124,7 +376,10 @@ export default function CalendarPage() {
       if (e.key === "Escape") {
         if (isSearchOpen) setIsSearchOpen(false);
         if (isDatePickerOpen) setIsDatePickerOpen(false);
+        return;
       }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (calendarView === "month" && !isModalOpen && !isSyncErrorModalOpen && !isSearchOpen && !isDatePickerOpen) {
         if (e.key === "ArrowLeft") {
@@ -146,76 +401,80 @@ export default function CalendarPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isSearchOpen, isDatePickerOpen, calendarView, isModalOpen, isSyncErrorModalOpen]);
 
-  useEffect(() => {
-    const cached = localStorage.getItem("chronoa_cache_calendar_main");
-    if (cached) {
-      try {
-        setEvents(JSON.parse(cached));
-        setIsLoading(false);
-      } catch (e) {}
-    }
+  const persistRawCache = useCallback((userId: string | null, list: CalendarEvent[]) => {
+    try {
+      const clean = list.filter((e) => !e.id.startsWith("tmp_"));
+      localStorage.setItem(
+        CALENDAR_CACHE_KEY,
+        JSON.stringify({ userId, events: clean })
+      );
+    } catch {}
   }, []);
 
-  const updateEventsIfChanged = (validData: CalendarEvent[]) => {
-    const serialized = JSON.stringify(validData);
-    setEvents((prev) => {
-      if (JSON.stringify(prev) === serialized) return prev;
-      localStorage.setItem("chronoa_cache_calendar_main", serialized);
-      return validData;
-    });
-  };
+  useEffect(() => {
+    const cached = localStorage.getItem(CALENDAR_CACHE_KEY);
+    if (!cached) return;
+    try {
+      const parsed = JSON.parse(cached);
+      const cachedUid = localStorage.getItem("chronoa_user_id");
+      if (Array.isArray(parsed)) {
+        setRawEvents(parsed as CalendarEvent[]);
+      } else if (parsed && Array.isArray(parsed.events) && (!parsed.userId || !cachedUid || parsed.userId === cachedUid)) {
+        setRawEvents(parsed.events as CalendarEvent[]);
+      }
+    } catch {}
+  }, []);
 
-  const fetchEvents = async () => {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) return;
-
-    const { data: sourcesData } = await supabase.from("calendar_sources").select("id, is_active").eq("user_id", user.id);
-    const inactiveSourceIds = sourcesData?.filter((s) => s.is_active === false).map((s) => s.id) || [];
-
-    const start = new Date(referenceDateRef.current);
-    start.setFullYear(start.getFullYear() - 1);
-    const end = new Date(referenceDateRef.current);
-    end.setFullYear(end.getFullYear() + 2);
-
-    syncExternalCalendars(user.id).then((errors) => {
-      setSyncErrors((prev) => {
-        const next = errors && errors.length > 0 ? errors : [];
-        return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+  const updateRawEventsIfChanged = useCallback(
+    (validData: CalendarEvent[], userId: string | null) => {
+      const serialized = JSON.stringify(validData);
+      setRawEvents((prev) => {
+        if (JSON.stringify(prev) === serialized) return prev;
+        persistRawCache(userId, validData);
+        return validData;
       });
+    },
+    [persistRawCache]
+  );
 
-      supabase
-        .from("calendar_events")
-        .select("*")
-        .eq("user_id", user.id)
-        .gte("end_time", start.toISOString())
-        .lte("start_time", end.toISOString())
-        .then(({ data }) => {
-          if (data) {
-            const validData = (data as CalendarEvent[]).filter(
-              (e) => !e.source_id || !inactiveSourceIds.includes(e.source_id)
-            );
-            updateEventsIfChanged(validData);
-          }
+  const fetchEvents = useCallback(
+    async (options?: { targetDate?: Date; forceExternalSync?: boolean; ignoreCooldown?: boolean }) => {
+      const isBackground = !options?.ignoreCooldown;
+      if (isBackground && mutationInFlightRef.current > 0) return;
+      if (isBackground && Date.now() - lastMutationAtRef.current < 1500) return;
+
+      const userId = await getActiveCalendarUserId();
+      if (!userId) return;
+
+      const anchorDate = options?.targetDate ?? referenceDateRef.current;
+      const start = subYears(startOfDay(anchorDate), 1);
+      const end = addYears(endOfDay(anchorDate), 2);
+
+      const seq = ++fetchSeqRef.current;
+      const startedAt = Date.now();
+
+      const { events, error } = await fetchCalendarEventsForRange(userId, start, end);
+      if (seq !== fetchSeqRef.current) return;
+      if (mutationInFlightRef.current > 0 || lastMutationAtRef.current >= startedAt) return;
+
+      if (!error) {
+        updateRawEventsIfChanged(events, userId);
+      }
+
+      // Sync subscribed ICS feeds without firing redundant DB reads when nothing changed
+      syncExternalCalendars(userId, Boolean(options?.forceExternalSync)).then(({ errors, didSync }) => {
+        setSyncErrors((prev) => {
+          const next = errors && errors.length > 0 ? errors : [];
+          return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
         });
-    });
 
-    const { data } = await supabase
-      .from("calendar_events")
-      .select("*")
-      .eq("user_id", user.id)
-      .gte("end_time", start.toISOString())
-      .lte("start_time", end.toISOString());
-
-    if (data) {
-      const validData = (data as CalendarEvent[]).filter(
-        (e) => !e.source_id || !inactiveSourceIds.includes(e.source_id)
-      );
-      updateEventsIfChanged(validData);
-    }
-    setIsLoading(false);
-  };
+        if (didSync && mutationInFlightRef.current === 0) {
+          void fetchEvents({ targetDate: anchorDate, ignoreCooldown: true });
+        }
+      });
+    },
+    [updateRawEventsIfChanged]
+  );
 
   const fetchEventsRef = useRef(fetchEvents);
   useEffect(() => {
@@ -223,19 +482,43 @@ export default function CalendarPage() {
   });
 
   useEffect(() => {
-    fetchEventsRef.current();
+    fetchEventsRef.current({ ignoreCooldown: true });
 
-    const intervalId = setInterval(() => {
-      fetchEventsRef.current();
-    }, 5000);
+    let realtimeDebounce: ReturnType<typeof setTimeout> | null = null;
+    const channelName = `calendar_changes_${Math.random().toString(36).slice(2, 8)}`;
 
     const channel = supabase
-      .channel("calendar_changes")
-      .on("postgres_changes", { event: "*", schema: "public", table: "calendar_events" }, () => fetchEventsRef.current())
+      .channel(channelName)
+      .on("postgres_changes", { event: "*", schema: "public", table: "calendar_events" }, () => {
+        if (realtimeDebounce) clearTimeout(realtimeDebounce);
+        realtimeDebounce = setTimeout(() => {
+          fetchEventsRef.current();
+        }, 300);
+      })
       .subscribe();
+
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        fetchEventsRef.current();
+      }
+    }, 15000);
+
+    const handleForeground = () => {
+      if (document.visibilityState === "visible") {
+        fetchEventsRef.current();
+      }
+    };
+
+    window.addEventListener("focus", handleForeground);
+    window.addEventListener("online", handleForeground);
+    document.addEventListener("visibilitychange", handleForeground);
 
     return () => {
       clearInterval(intervalId);
+      if (realtimeDebounce) clearTimeout(realtimeDebounce);
+      window.removeEventListener("focus", handleForeground);
+      window.removeEventListener("online", handleForeground);
+      document.removeEventListener("visibilitychange", handleForeground);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -244,26 +527,87 @@ export default function CalendarPage() {
   useEffect(() => {
     if (referenceDate.getFullYear() !== fetchedYear) {
       setFetchedYear(referenceDate.getFullYear());
-      fetchEventsRef.current();
+      fetchEventsRef.current({ targetDate: referenceDate, ignoreCooldown: true });
     }
   }, [referenceDate, fetchedYear]);
 
+  const weekStartDate = useMemo(() => startOfWeek(referenceDate), [referenceDate]);
+
+  // Expand recurring rules strictly for the active visible view so even year 2035+ renders instantly
+  const visibleEvents = useMemo(() => {
+    let rangeStart: Date;
+    let rangeEnd: Date;
+
+    if (calendarView === "month") {
+      rangeStart = startOfWeek(startOfMonth(referenceDate));
+      rangeEnd = endOfWeek(endOfMonth(referenceDate));
+    } else if (calendarView === "week") {
+      rangeStart = startOfDay(weekStartDate);
+      rangeEnd = endOfDay(addDays(weekStartDate, 6));
+    } else if (calendarView === "2-day") {
+      rangeStart = startOfDay(referenceDate);
+      rangeEnd = endOfDay(addDays(referenceDate, 1));
+    } else {
+      rangeStart = startOfDay(referenceDate);
+      rangeEnd = endOfDay(referenceDate);
+    }
+
+    return expandRecurringEvents(rawEvents, rangeStart, rangeEnd);
+  }, [rawEvents, calendarView, referenceDate, weekStartDate]);
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+
+    const searchStart = subYears(startOfDay(referenceDate), 1);
+    const searchEnd = addYears(endOfDay(referenceDate), 2);
+    const pool = expandRecurringEvents(rawEvents, searchStart, searchEnd);
+
+    const matches = pool
+      .filter((e) => e.title.toLowerCase().includes(q))
+      .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+
+    // Keep recurring hits concise by showing the nearest upcoming (or most recent) instance per series
+    const deduped: CalendarEvent[] = [];
+    const seenSeries = new Set<string>();
+    const todayStartMs = startOfDay(new Date()).getTime();
+
+    for (const ev of matches) {
+      if (!ev.series_id) {
+        deduped.push(ev);
+        continue;
+      }
+      if (seenSeries.has(ev.series_id)) continue;
+      if (new Date(ev.start_time).getTime() >= todayStartMs) {
+        seenSeries.add(ev.series_id);
+        deduped.push(ev);
+      }
+    }
+
+    for (const ev of matches) {
+      if (ev.series_id && !seenSeries.has(ev.series_id)) {
+        seenSeries.add(ev.series_id);
+        deduped.push(ev);
+      }
+    }
+
+    return deduped
+      .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime())
+      .slice(0, 40);
+  }, [searchQuery, rawEvents, referenceDate]);
+
   const handlePrev = () => {
-    if (calendarView === "month") setReferenceDate(subMonths(referenceDate, 1));
-    else if (calendarView === "week") {
-      if (referenceDate.getDay() !== 0) setReferenceDate(startOfWeek(referenceDate));
-      else setReferenceDate(addDays(referenceDate, -7));
-    } else if (calendarView === "2-day") setReferenceDate(addDays(referenceDate, -1));
-    else setReferenceDate(addDays(referenceDate, -1));
+    if (calendarView === "month") setReferenceDate((prev) => subMonths(prev, 1));
+    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev), -1));
+    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, -1));
+    else setReferenceDate((prev) => addDays(prev, -1));
   };
 
   const handleNext = () => {
-    if (calendarView === "month") setReferenceDate(addMonths(referenceDate, 1));
-    else if (calendarView === "week") {
-      if (referenceDate.getDay() !== 0) setReferenceDate(addWeeks(startOfWeek(referenceDate), 1));
-      else setReferenceDate(addDays(referenceDate, 7));
-    } else if (calendarView === "2-day") setReferenceDate(addDays(referenceDate, 1));
-    else setReferenceDate(addDays(referenceDate, 1));
+    if (calendarView === "month") setReferenceDate((prev) => addMonths(prev, 1));
+    else if (calendarView === "week") setReferenceDate((prev) => addWeeks(startOfWeek(prev), 1));
+    else if (calendarView === "2-day") setReferenceDate((prev) => addDays(prev, 1));
+    else setReferenceDate((prev) => addDays(prev, 1));
   };
 
   const handleToday = () => {
@@ -276,9 +620,9 @@ export default function CalendarPage() {
     if (calendarView === "month") {
       return isSameDay(referenceDate, now) ? now : referenceDate;
     } else if (calendarView === "week") {
-      const end = addDays(referenceDate, 6);
-      if (now >= startOfDay(referenceDate) && now <= endOfDay(end)) return now;
-      return referenceDate;
+      const end = addDays(weekStartDate, 6);
+      if (now >= startOfDay(weekStartDate) && now <= endOfDay(end)) return now;
+      return weekStartDate;
     } else if (calendarView === "2-day") {
       const end = addDays(referenceDate, 1);
       if (now >= startOfDay(referenceDate) && now <= endOfDay(end)) return now;
@@ -306,227 +650,90 @@ export default function CalendarPage() {
     setIsModalOpen(true);
   };
 
-  const generateRecurringEvents = async (base: CalendarEvent, seriesId: string) => {
-    const instances: any[] = [];
-    let currentStart = new Date(base.start_time);
-    let currentEnd = new Date(base.end_time);
-    const limitDate = addYears(new Date(base.start_time), 1);
-
-    while (currentStart < limitDate) {
-      if (base.repeat_pattern === "daily") {
-        currentStart = addDays(currentStart, 1);
-        currentEnd = addDays(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "weekly") {
-        currentStart = addWeeks(currentStart, 1);
-        currentEnd = addWeeks(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "monthly") {
-        currentStart = addMonths(currentStart, 1);
-        currentEnd = addMonths(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "yearly") {
-        currentStart = addYears(currentStart, 1);
-        currentEnd = addYears(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern?.startsWith("custom:")) {
-        currentStart = addDays(currentStart, 1);
-        currentEnd = addDays(currentEnd, 1);
-        const activeDays = base.repeat_pattern.split(":")[1].split(",").map(Number);
-        if (activeDays.includes(currentStart.getDay())) {
-          instances.push({
-            ...base,
-            id: crypto.randomUUID(),
-            series_id: seriesId,
-            start_time: currentStart.toISOString(),
-            end_time: currentEnd.toISOString(),
-          });
-        }
-      } else break;
-    }
-
-    setEvents((prev) => [...prev, ...instances]);
-    await supabase.from("calendar_events").insert(instances);
-  };
-
   const handleSaveEvent = async (
     updates: Partial<CalendarEvent>,
     updateMode: "this" | "future",
     originalEventObj?: CalendarEvent | null
   ) => {
     const referenceEvent = originalEventObj || selectedEvent;
+    const userId = await getActiveCalendarUserId();
+    if (!userId) return;
+
+    const prevSnapshot = rawEventsRef.current;
+    const nextOptimistic = applyOptimisticSaveToRaw(
+      prevSnapshot,
+      updates,
+      updateMode,
+      referenceEvent,
+      userId
+    );
+    setRawEvents(nextOptimistic);
 
     if (referenceEvent?.is_readonly) {
-      if (updates.color && referenceEvent.source_id) {
-        setEvents((prev) =>
-          prev.map((e) => (e.source_id === referenceEvent.source_id ? { ...e, color: updates.color! } : e))
-        );
-      }
       setTimeout(() => {
-        fetchEventsRef.current();
-      }, 500);
+        fetchEventsRef.current({ ignoreCooldown: true });
+      }, 250);
       return;
     }
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) return;
+    mutationInFlightRef.current += 1;
+    lastMutationAtRef.current = Date.now();
 
-    const baseEvent = { ...updates, user_id: user.id };
+    const result = await saveCalendarEvent({
+      userId,
+      updates,
+      updateMode,
+      originalEvent: referenceEvent,
+    });
 
-    if (updates.id) {
-      const nowIso = new Date().toISOString();
-      const shouldSetUpdatedAt = Boolean(referenceEvent && "updated_at" in referenceEvent);
-      const shouldSetCreatedAt = Boolean(referenceEvent && "created_at" in referenceEvent);
-      const isUpgradingToSeries = !referenceEvent?.series_id && updates.repeat_pattern && updates.repeat_pattern !== "none";
+    mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1);
+    lastMutationAtRef.current = Date.now();
 
-      if (isUpgradingToSeries) {
-        const newSeriesId = crypto.randomUUID();
-        const upgradedEvent = {
-          ...baseEvent,
-          series_id: newSeriesId,
-          ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-        } as CalendarEvent;
-
-        setEvents((prev) => prev.map((e) => (e.id === updates.id ? { ...upgradedEvent } : e)));
-        await supabase.from("calendar_events").update({ ...upgradedEvent }).eq("id", updates.id);
-
-        await generateRecurringEvents(upgradedEvent, newSeriesId);
-      } else if (updateMode === "this" || !updates.series_id) {
-        const eventUpdates = {
-          ...updates,
-          ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-        };
-        setEvents((prev) => prev.map((e) => (e.id === updates.id ? ({ ...e, ...eventUpdates } as CalendarEvent) : e)));
-        await supabase.from("calendar_events").update(eventUpdates).eq("id", updates.id);
-      } else {
-        const timeChanged =
-          new Date(updates.start_time!).getTime() !== new Date(referenceEvent!.start_time).getTime() ||
-          new Date(updates.end_time!).getTime() !== new Date(referenceEvent!.end_time).getTime() ||
-          updates.is_all_day !== referenceEvent!.is_all_day ||
-          updates.repeat_pattern !== referenceEvent!.repeat_pattern;
-
-        const currentStartTime = new Date(referenceEvent!.start_time);
-
-        if (timeChanged) {
-          setEvents((prev) =>
-            prev.filter((e) => !(e.series_id === updates.series_id && new Date(e.start_time) >= currentStartTime))
-          );
-          await supabase
-            .from("calendar_events")
-            .delete()
-            .eq("series_id", updates.series_id)
-            .gte("start_time", currentStartTime.toISOString());
-
-          const newInstanceId = crypto.randomUUID();
-          const isNowStandalone = !updates.repeat_pattern || updates.repeat_pattern === "none";
-
-          const updatedCurrent = {
-            ...baseEvent,
-            id: newInstanceId,
-            series_id: isNowStandalone ? null : updates.series_id,
-            ...(shouldSetCreatedAt ? { created_at: nowIso } : {}),
-            ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-          } as CalendarEvent;
-
-          setEvents((prev) => [...prev, updatedCurrent]);
-          await supabase.from("calendar_events").insert(updatedCurrent);
-
-          if (!isNowStandalone && updatedCurrent.series_id) {
-            await generateRecurringEvents(updatedCurrent, updates.series_id);
-          }
-        } else {
-          const diff: any = {};
-          if (updates.title !== referenceEvent!.title) diff.title = updates.title;
-          if (updates.description !== referenceEvent!.description) diff.description = updates.description;
-          if (updates.location !== referenceEvent!.location) diff.location = updates.location;
-          if (updates.meeting_url !== referenceEvent!.meeting_url) diff.meeting_url = updates.meeting_url;
-          if (updates.color !== referenceEvent!.color) diff.color = updates.color;
-
-          if (Object.keys(diff).length > 0) {
-            if (shouldSetUpdatedAt) diff.updated_at = nowIso;
-
-            setEvents((prev) =>
-              prev.map((e) => {
-                if (e.series_id === updates.series_id && new Date(e.start_time) >= currentStartTime) {
-                  return { ...e, ...diff };
-                }
-                return e;
-              })
-            );
-
-            await supabase
-              .from("calendar_events")
-              .update(diff)
-              .eq("series_id", updates.series_id)
-              .gte("start_time", currentStartTime.toISOString());
-          }
-        }
-      }
-    } else {
-      if (updates.repeat_pattern && updates.repeat_pattern !== "none") {
-        const seriesId = crypto.randomUUID();
-        const firstInstanceId = crypto.randomUUID();
-        const firstInstance = { ...baseEvent, id: firstInstanceId, series_id: seriesId } as CalendarEvent;
-
-        setEvents((prev) => [...prev, firstInstance]);
-        await supabase.from("calendar_events").insert(firstInstance);
-        await generateRecurringEvents(firstInstance, seriesId);
-      } else {
-        const tempId = crypto.randomUUID();
-        const newEvent = { ...baseEvent, id: tempId } as CalendarEvent;
-        setEvents((prev) => [...prev, newEvent]);
-        await supabase.from("calendar_events").insert(newEvent);
-      }
+    if (!result.ok) {
+      setRawEvents(prevSnapshot);
+      showConfirmDialog({
+        title: "Could Not Save Event",
+        message: result.error || "Please check your internet connection and try again.",
+        confirmText: "OK",
+        onConfirm: () => {},
+      });
+      return;
     }
-    setTimeout(() => {
-      fetchEventsRef.current();
-    }, 500);
+
+    await fetchEventsRef.current({ ignoreCooldown: true });
   };
 
   const handleDeleteEvent = async (event: CalendarEvent, deleteMode: "this" | "future") => {
-    if (deleteMode === "this" || !event.series_id) {
-      setEvents((prev) => prev.filter((e) => e.id !== event.id));
-      await supabase.from("calendar_events").delete().eq("id", event.id);
-    } else {
-      const currentStartTime = new Date(event.start_time);
-      setEvents((prev) =>
-        prev.filter((e) => !(e.series_id === event.series_id && new Date(e.start_time) >= currentStartTime))
-      );
-      await supabase
-        .from("calendar_events")
-        .delete()
-        .eq("series_id", event.series_id)
-        .gte("start_time", currentStartTime.toISOString());
+    const userId = await getActiveCalendarUserId();
+    if (!userId) return;
+
+    const prevSnapshot = rawEventsRef.current;
+    setRawEvents(applyOptimisticDeleteToRaw(prevSnapshot, event, deleteMode));
+
+    mutationInFlightRef.current += 1;
+    lastMutationAtRef.current = Date.now();
+
+    const result = await deleteCalendarEvent({
+      userId,
+      event,
+      deleteMode,
+    });
+
+    mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1);
+    lastMutationAtRef.current = Date.now();
+
+    if (!result.ok) {
+      setRawEvents(prevSnapshot);
+      showConfirmDialog({
+        title: "Could Not Delete Event",
+        message: result.error || "Please check your internet connection and try again.",
+        confirmText: "OK",
+        onConfirm: () => {},
+      });
+      return;
     }
-    setTimeout(() => {
-      fetchEventsRef.current();
-    }, 500);
+
+    await fetchEventsRef.current({ ignoreCooldown: true });
   };
 
   const handleEventMove = (event: CalendarEvent, newStart: Date, newEnd: Date, newIsAllDay?: boolean) => {
@@ -555,22 +762,20 @@ export default function CalendarPage() {
   };
 
   const handleSearchResultClick = (e: CalendarEvent) => {
-    setReferenceDate(new Date(e.start_time));
+    setReferenceDate(startOfDay(new Date(e.start_time)));
     setCalendarView("day");
     setTargetScrollTime(e.start_time);
     setIsSearchOpen(false);
   };
 
-  const filteredEvents = searchQuery
-    ? events.filter((e) => e.title.toLowerCase().includes(searchQuery.toLowerCase()))
-    : [];
-
   const displayTitle = () => {
     if (calendarView === "month") return format(referenceDate, "MMMM yyyy");
-    if (calendarView === "week")
-      return `${format(referenceDate, "MMM d")} - ${format(addDays(referenceDate, 6), "MMM d, yyyy")}`;
-    if (calendarView === "2-day")
+    if (calendarView === "week") {
+      return `${format(weekStartDate, "MMM d")} - ${format(addDays(weekStartDate, 6), "MMM d, yyyy")}`;
+    }
+    if (calendarView === "2-day") {
       return `${format(referenceDate, "MMM d")} - ${format(addDays(referenceDate, 1), "MMM d, yyyy")}`;
+    }
     return format(referenceDate, "MMMM d, yyyy");
   };
 
@@ -636,7 +841,7 @@ export default function CalendarPage() {
                     e.stopPropagation();
                     const d = new Date(referenceDate);
                     d.setMonth(i);
-                    setReferenceDate(d);
+                    setReferenceDate(startOfDay(d));
                     setIsDatePickerOpen(false);
                   }}
                   className={`py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-colors ${
@@ -722,8 +927,7 @@ export default function CalendarPage() {
                 key={i}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (calendarView === "week") setReferenceDate(startOfWeek(d));
-                  else setReferenceDate(d);
+                  setReferenceDate(startOfDay(d));
                   setIsDatePickerOpen(false);
                 }}
                 className={`h-8 rounded-lg text-xs font-medium transition-colors ${
@@ -807,8 +1011,8 @@ export default function CalendarPage() {
                   </div>
                   <div className="max-h-[300px] overflow-y-auto no-scrollbar space-y-1">
                     {searchQuery ? (
-                      filteredEvents.length > 0 ? (
-                        filteredEvents.map((e) => (
+                      searchResults.length > 0 ? (
+                        searchResults.map((e) => (
                           <div
                             key={e.id}
                             onClick={() => handleSearchResultClick(e)}
@@ -869,8 +1073,8 @@ export default function CalendarPage() {
                   </div>
                   <div className="max-h-[300px] overflow-y-auto no-scrollbar space-y-1">
                     {searchQuery ? (
-                      filteredEvents.length > 0 ? (
-                        filteredEvents.map((e) => (
+                      searchResults.length > 0 ? (
+                        searchResults.map((e) => (
                           <div
                             key={e.id}
                             onClick={() => handleSearchResultClick(e)}
@@ -951,9 +1155,9 @@ export default function CalendarPage() {
           {calendarView === "month" && (
             <MonthView
               currentDate={referenceDate}
-              events={events}
+              events={visibleEvents}
               onEventClick={openEditModal}
-              onDayClick={(d) => setReferenceDate(d)}
+              onDayClick={(d) => setReferenceDate(startOfDay(d))}
               onEventMove={handleEventMove}
               eventColors={EVENT_COLORS}
               selectedDate={referenceDate}
@@ -964,8 +1168,8 @@ export default function CalendarPage() {
           {calendarView === "week" && (
             <WeekView
               targetScrollTime={targetScrollTime}
-              currentDate={referenceDate}
-              events={events}
+              currentDate={weekStartDate}
+              events={visibleEvents}
               onEventClick={openEditModal}
               onTimeRangeSelected={openAddModal}
               onEventMove={handleEventMove}
@@ -978,7 +1182,7 @@ export default function CalendarPage() {
             <WeekView
               targetScrollTime={targetScrollTime}
               currentDate={referenceDate}
-              events={events}
+              events={visibleEvents}
               onEventClick={openEditModal}
               onTimeRangeSelected={openAddModal}
               onEventMove={handleEventMove}
@@ -991,7 +1195,7 @@ export default function CalendarPage() {
             <DayView
               targetScrollTime={targetScrollTime}
               currentDate={referenceDate}
-              events={events}
+              events={visibleEvents}
               onEventClick={openEditModal}
               onTimeRangeSelected={openAddModal}
               onEventMove={handleEventMove}
@@ -1019,6 +1223,8 @@ export default function CalendarPage() {
         initialEvent={selectedEvent}
         dragTimeRange={dragTimeRange}
         defaultBaseDate={defaultBaseDate}
+        showDayPreview={true}
+        seedEvents={rawEvents}
       />
 
       {isSyncErrorModalOpen && (

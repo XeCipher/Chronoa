@@ -1,15 +1,22 @@
 // frontend/components/calendar/TodayCalendarWidget.tsx
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabase";
 import { CalendarEvent } from "@/types/app.types";
-import { format, isSameDay, addYears, addDays, addWeeks, addMonths, endOfDay } from "date-fns";
-import { getEventLocalDayRange, getVisualEventEnd } from "@/lib/calendarTime";
+import { format, startOfDay, endOfDay } from "date-fns";
+import { getEventLocalDayRange } from "@/lib/calendarTime";
 import { Calendar as CalendarIcon, ChevronDown, ChevronUp, Video } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 import EventModal from "./EventModal";
 import { syncExternalCalendars } from "@/lib/icsParser";
+import {
+  deleteCalendarEvent,
+  expandRecurringEvents,
+  fetchCalendarEventsForRange,
+  getActiveCalendarUserId,
+  saveCalendarEvent,
+} from "@/lib/calendarRecurrence";
 
 const EVENT_COLORS: Record<string, string> = {
   amber: "bg-[#c2956e]/20 text-[#9e7653] dark:bg-[#c2956e]/20 dark:text-[#d1a784]",
@@ -19,6 +26,8 @@ const EVENT_COLORS: Record<string, string> = {
   emerald: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300",
   sage: "bg-[#7ca982]/20 text-[#5a8060] dark:bg-[#7ca982]/20 dark:text-[#8cbd92]",
 };
+
+const TODAY_CACHE_KEY = "chronoa_cache_calendar_today";
 
 interface Props {
   variant: "home" | "tasks";
@@ -31,15 +40,18 @@ const formatTimeStr = (d: Date) => (d.getMinutes() === 0 ? format(d, "h a") : fo
 const escapeRegExp = (string: string) => string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export default function TodayCalendarWidget({ variant, searchQuery = "", className = "" }: Props) {
-  const [events, setEvents] = useState<CalendarEvent[]>([]);
+  const [rawEvents, setRawEvents] = useState<CalendarEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [defaultModalTitle, setDefaultModalTitle] = useState("");
-  const [isFromTask, setIsFromTask] = useState(false);
 
-  const { calendarWidgetCollapsed, setCalendarWidgetCollapsed } = useUiStore();
+  const { calendarWidgetCollapsed, setCalendarWidgetCollapsed, showConfirmDialog } = useUiStore();
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const mutationInFlightRef = useRef(0);
+  const lastMutationAtRef = useRef(0);
+  const fetchSeqRef = useRef(0);
 
   const scrollTimeout = useRef<NodeJS.Timeout | null>(null);
   const [isUserScrolling, setIsUserScrolling] = useState(false);
@@ -58,102 +70,115 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     }, 10000);
   };
 
-  const updateTodayEventsIfChanged = useCallback((todayEvents: CalendarEvent[]) => {
-    const serialized = JSON.stringify(todayEvents);
-    setEvents((prev) => {
-      if (JSON.stringify(prev) === serialized) return prev;
-      localStorage.setItem("chronoa_cache_calendar_today", serialized);
-      return todayEvents;
-    });
+  const persistCache = useCallback((userId: string | null, list: CalendarEvent[]) => {
+    try {
+      localStorage.setItem(TODAY_CACHE_KEY, JSON.stringify({ userId, events: list }));
+    } catch {}
   }, []);
 
-  const fetchTodayEvents = useCallback(async () => {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) return;
+  const updateRawIfChanged = useCallback(
+    (nextRaw: CalendarEvent[], userId: string | null) => {
+      const serialized = JSON.stringify(nextRaw);
+      setRawEvents((prev) => {
+        if (JSON.stringify(prev) === serialized) return prev;
+        persistCache(userId, nextRaw);
+        return nextRaw;
+      });
+    },
+    [persistCache]
+  );
 
-    const { data: sourcesData } = await supabase.from("calendar_sources").select("id, is_active").eq("user_id", user.id);
-    const inactiveSourceIds = sourcesData?.filter((s) => s.is_active === false).map((s) => s.id) || [];
+  const fetchTodayEvents = useCallback(
+    async (ignoreCooldown = false) => {
+      if (!ignoreCooldown && mutationInFlightRef.current > 0) return;
+      if (!ignoreCooldown && Date.now() - lastMutationAtRef.current < 1500) return;
 
-    const today = new Date();
-    const start = new Date(today);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(today);
-    end.setHours(23, 59, 59, 999);
-    const todayStr = format(today, "yyyy-MM-dd");
+      const userId = await getActiveCalendarUserId();
+      if (!userId) return;
 
-    // Pad DB bounds so all-day events created in other timezones are fetched and normalized locally
-    const queryStart = new Date(start.getTime() - 14 * 60 * 60 * 1000);
-    const queryEnd = new Date(end.getTime() + 14 * 60 * 60 * 1000);
+      const today = new Date();
+      const start = startOfDay(today);
+      const end = endOfDay(today);
 
-    const filterForToday = (list: CalendarEvent[]) =>
-      list
-        .filter((e) => !e.source_id || !inactiveSourceIds.includes(e.source_id))
-        .filter((e) => {
-          if (e.is_all_day) {
-            const { startStr, endStr } = getEventLocalDayRange(e);
-            return todayStr >= startStr && todayStr <= endStr;
-          }
-          const evStart = new Date(e.start_time);
-          const evVisualEnd = getVisualEventEnd(evStart, new Date(e.end_time), e.is_all_day);
-          return isSameDay(evStart, today) || (evStart <= end && evVisualEnd >= start);
-        })
-        .sort((a, b) => {
-          const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
-          const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
-          return aStart - bStart;
-        });
+      const seq = ++fetchSeqRef.current;
+      const startedAt = Date.now();
 
-    syncExternalCalendars(user.id).then(() => {
-      supabase
-        .from("calendar_events")
-        .select("*")
-        .eq("user_id", user.id)
-        .gte("end_time", queryStart.toISOString())
-        .lte("start_time", queryEnd.toISOString())
-        .then(({ data }) => {
-          if (data) {
-            updateTodayEventsIfChanged(filterForToday(data as CalendarEvent[]));
-          }
-        });
-    });
+      const { events: fetched, error } = await fetchCalendarEventsForRange(userId, start, end);
+      if (seq !== fetchSeqRef.current) return;
+      if (mutationInFlightRef.current > 0 || lastMutationAtRef.current >= startedAt) return;
 
-    const { data } = await supabase
-      .from("calendar_events")
-      .select("*")
-      .eq("user_id", user.id)
-      .gte("end_time", queryStart.toISOString())
-      .lte("start_time", queryEnd.toISOString());
+      if (!error) {
+        updateRawIfChanged(fetched, userId);
+      }
+      setLoading(false);
 
-    if (data) {
-      updateTodayEventsIfChanged(filterForToday(data as CalendarEvent[]));
-    }
-    setLoading(false);
-  }, [updateTodayEventsIfChanged]);
+      // Only re-query Supabase if the external ICS sync actually changed rows
+      syncExternalCalendars(userId).then(({ didSync }) => {
+        if (didSync && mutationInFlightRef.current === 0) {
+          void fetchTodayEvents(true);
+        }
+      });
+    },
+    [updateRawIfChanged]
+  );
 
   useEffect(() => {
-    const cached = localStorage.getItem("chronoa_cache_calendar_today");
+    const cached = localStorage.getItem(TODAY_CACHE_KEY);
     if (cached) {
       try {
-        setEvents(JSON.parse(cached));
-        setLoading(false);
-      } catch (e) {}
+        const parsed = JSON.parse(cached);
+        const cachedUid = localStorage.getItem("chronoa_user_id");
+        if (Array.isArray(parsed)) {
+          setRawEvents(parsed as CalendarEvent[]);
+          setLoading(false);
+        } else if (
+          parsed &&
+          Array.isArray(parsed.events) &&
+          (!parsed.userId || !cachedUid || parsed.userId === cachedUid)
+        ) {
+          setRawEvents(parsed.events as CalendarEvent[]);
+          setLoading(false);
+        }
+      } catch {}
     }
 
-    fetchTodayEvents();
+    fetchTodayEvents(true);
 
-    const intervalId = setInterval(() => {
-      fetchTodayEvents();
-    }, 5000);
+    let realtimeDebounce: ReturnType<typeof setTimeout> | null = null;
+    const channelName = `calendar_today_${Math.random().toString(36).slice(2, 8)}`;
 
     const channel = supabase
-      .channel("calendar_today")
-      .on("postgres_changes", { event: "*", schema: "public", table: "calendar_events" }, fetchTodayEvents)
+      .channel(channelName)
+      .on("postgres_changes", { event: "*", schema: "public", table: "calendar_events" }, () => {
+        if (realtimeDebounce) clearTimeout(realtimeDebounce);
+        realtimeDebounce = setTimeout(() => {
+          fetchTodayEvents(false);
+        }, 300);
+      })
       .subscribe();
+
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        fetchTodayEvents(false);
+      }
+    }, 15000);
+
+    const handleForeground = () => {
+      if (document.visibilityState === "visible") {
+        fetchTodayEvents(false);
+      }
+    };
+
+    window.addEventListener("focus", handleForeground);
+    window.addEventListener("online", handleForeground);
+    document.addEventListener("visibilitychange", handleForeground);
 
     return () => {
       clearInterval(intervalId);
+      if (realtimeDebounce) clearTimeout(realtimeDebounce);
+      window.removeEventListener("focus", handleForeground);
+      window.removeEventListener("online", handleForeground);
+      document.removeEventListener("visibilitychange", handleForeground);
       supabase.removeChannel(channel);
     };
   }, [fetchTodayEvents]);
@@ -162,12 +187,23 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     const handleAddToCal = (e: any) => {
       setDefaultModalTitle(e.detail.title);
       setSelectedEvent(null);
-      setIsFromTask(true);
       setIsModalOpen(true);
     };
     window.addEventListener("chronoa-add-to-calendar", handleAddToCal);
     return () => window.removeEventListener("chronoa-add-to-calendar", handleAddToCal);
   }, []);
+
+  const events = useMemo(() => {
+    const today = new Date();
+    const start = startOfDay(today);
+    const end = endOfDay(today);
+
+    return expandRecurringEvents(rawEvents, start, end).sort((a, b) => {
+      const aStart = a.is_all_day ? getEventLocalDayRange(a).startDay.getTime() : new Date(a.start_time).getTime();
+      const bStart = b.is_all_day ? getEventLocalDayRange(b).startDay.getTime() : new Date(b.start_time).getTime();
+      return aStart - bStart;
+    });
+  }, [rawEvents]);
 
   const filteredEvents = events.filter((e) => {
     if (!searchQuery) return true;
@@ -231,74 +267,8 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
   const handleEventClick = (e: CalendarEvent) => {
     if (variant === "tasks") {
       setSelectedEvent(e);
-      setIsFromTask(false);
       setIsModalOpen(true);
     }
-  };
-
-  const generateRecurringEvents = async (base: CalendarEvent, seriesId: string) => {
-    const instances: any[] = [];
-    let currentStart = new Date(base.start_time);
-    let currentEnd = new Date(base.end_time);
-    const limitDate = addYears(new Date(base.start_time), 1);
-
-    while (currentStart < limitDate) {
-      if (base.repeat_pattern === "daily") {
-        currentStart = addDays(currentStart, 1);
-        currentEnd = addDays(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "weekly") {
-        currentStart = addWeeks(currentStart, 1);
-        currentEnd = addWeeks(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "monthly") {
-        currentStart = addMonths(currentStart, 1);
-        currentEnd = addMonths(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern === "yearly") {
-        currentStart = addYears(currentStart, 1);
-        currentEnd = addYears(currentEnd, 1);
-        instances.push({
-          ...base,
-          id: crypto.randomUUID(),
-          series_id: seriesId,
-          start_time: currentStart.toISOString(),
-          end_time: currentEnd.toISOString(),
-        });
-      } else if (base.repeat_pattern?.startsWith("custom:")) {
-        currentStart = addDays(currentStart, 1);
-        currentEnd = addDays(currentEnd, 1);
-        const activeDays = base.repeat_pattern.split(":")[1].split(",").map(Number);
-        if (activeDays.includes(currentStart.getDay())) {
-          instances.push({
-            ...base,
-            id: crypto.randomUUID(),
-            series_id: seriesId,
-            start_time: currentStart.toISOString(),
-            end_time: currentEnd.toISOString(),
-          });
-        }
-      } else break;
-    }
-    await supabase.from("calendar_events").insert(instances);
   };
 
   const handleSaveEvent = async (
@@ -307,118 +277,67 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
     originalEventObj?: CalendarEvent | null
   ) => {
     const referenceEvent = originalEventObj || selectedEvent;
+    const userId = await getActiveCalendarUserId();
+    if (!userId) return;
 
     if (referenceEvent?.is_readonly) {
-      await fetchTodayEvents();
+      await fetchTodayEvents(true);
       return;
     }
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) return;
+    mutationInFlightRef.current += 1;
+    lastMutationAtRef.current = Date.now();
 
-    const baseEvent = { ...updates, user_id: user.id };
+    const result = await saveCalendarEvent({
+      userId,
+      updates,
+      updateMode,
+      originalEvent: referenceEvent,
+    });
 
-    if (updates.id) {
-      const nowIso = new Date().toISOString();
-      const shouldSetUpdatedAt = Boolean(referenceEvent && "updated_at" in referenceEvent);
-      const shouldSetCreatedAt = Boolean(referenceEvent && "created_at" in referenceEvent);
-      const isUpgradingToSeries = !referenceEvent?.series_id && updates.repeat_pattern && updates.repeat_pattern !== "none";
+    mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1);
+    lastMutationAtRef.current = Date.now();
 
-      if (isUpgradingToSeries) {
-        const newSeriesId = crypto.randomUUID();
-        const upgradedEvent = {
-          ...baseEvent,
-          series_id: newSeriesId,
-          ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-        } as CalendarEvent;
-        await supabase.from("calendar_events").update({ ...upgradedEvent }).eq("id", updates.id);
-        await generateRecurringEvents(upgradedEvent, newSeriesId);
-      } else if (updateMode === "this" || !updates.series_id) {
-        const eventUpdates = {
-          ...updates,
-          ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-        };
-        await supabase.from("calendar_events").update(eventUpdates).eq("id", updates.id);
-      } else {
-        const timeChanged =
-          new Date(updates.start_time!).getTime() !== new Date(referenceEvent!.start_time).getTime() ||
-          new Date(updates.end_time!).getTime() !== new Date(referenceEvent!.end_time).getTime() ||
-          updates.is_all_day !== referenceEvent!.is_all_day ||
-          updates.repeat_pattern !== referenceEvent!.repeat_pattern;
-
-        const currentStartTime = new Date(referenceEvent!.start_time);
-
-        if (timeChanged) {
-          await supabase
-            .from("calendar_events")
-            .delete()
-            .eq("series_id", updates.series_id)
-            .gte("start_time", currentStartTime.toISOString());
-
-          const newInstanceId = crypto.randomUUID();
-          const isNowStandalone = !updates.repeat_pattern || updates.repeat_pattern === "none";
-
-          const updatedCurrent = {
-            ...baseEvent,
-            id: newInstanceId,
-            series_id: isNowStandalone ? null : updates.series_id,
-            ...(shouldSetCreatedAt ? { created_at: nowIso } : {}),
-            ...(shouldSetUpdatedAt ? { updated_at: nowIso } : {}),
-          } as CalendarEvent;
-
-          await supabase.from("calendar_events").insert(updatedCurrent);
-          if (!isNowStandalone && updatedCurrent.series_id) {
-            await generateRecurringEvents(updatedCurrent, updates.series_id);
-          }
-        } else {
-          const diff: any = {};
-          if (updates.title !== referenceEvent!.title) diff.title = updates.title;
-          if (updates.description !== referenceEvent!.description) diff.description = updates.description;
-          if (updates.location !== referenceEvent!.location) diff.location = updates.location;
-          if (updates.meeting_url !== referenceEvent!.meeting_url) diff.meeting_url = updates.meeting_url;
-          if (updates.color !== referenceEvent!.color) diff.color = updates.color;
-
-          if (Object.keys(diff).length > 0) {
-            if (shouldSetUpdatedAt) diff.updated_at = nowIso;
-
-            await supabase
-              .from("calendar_events")
-              .update(diff)
-              .eq("series_id", updates.series_id)
-              .gte("start_time", currentStartTime.toISOString());
-          }
-        }
-      }
-    } else {
-      const tempId = crypto.randomUUID();
-      const newEvent = { ...baseEvent, id: tempId };
-
-      if (updates.repeat_pattern && updates.repeat_pattern !== "none") {
-        const seriesId = crypto.randomUUID();
-        newEvent.series_id = seriesId;
-        await supabase.from("calendar_events").insert(newEvent);
-        await generateRecurringEvents(newEvent as CalendarEvent, seriesId);
-      } else {
-        await supabase.from("calendar_events").insert(newEvent);
-      }
+    if (!result.ok) {
+      showConfirmDialog({
+        title: "Could Not Save Event",
+        message: result.error || "Please check your internet connection and try again.",
+        confirmText: "OK",
+        onConfirm: () => {},
+      });
+      return;
     }
-    await fetchTodayEvents();
+
+    await fetchTodayEvents(true);
   };
 
   const handleDeleteEvent = async (event: CalendarEvent, deleteMode: "this" | "future") => {
-    if (deleteMode === "this" || !event.series_id) {
-      await supabase.from("calendar_events").delete().eq("id", event.id);
-    } else {
-      const currentStartTime = new Date(event.start_time);
-      await supabase
-        .from("calendar_events")
-        .delete()
-        .eq("series_id", event.series_id)
-        .gte("start_time", currentStartTime.toISOString());
+    const userId = await getActiveCalendarUserId();
+    if (!userId) return;
+
+    mutationInFlightRef.current += 1;
+    lastMutationAtRef.current = Date.now();
+
+    const result = await deleteCalendarEvent({
+      userId,
+      event,
+      deleteMode,
+    });
+
+    mutationInFlightRef.current = Math.max(0, mutationInFlightRef.current - 1);
+    lastMutationAtRef.current = Date.now();
+
+    if (!result.ok) {
+      showConfirmDialog({
+        title: "Could Not Delete Event",
+        message: result.error || "Please check your internet connection and try again.",
+        confirmText: "OK",
+        onConfirm: () => {},
+      });
+      return;
     }
-    await fetchTodayEvents();
+
+    await fetchTodayEvents(true);
   };
 
   const containerClasses =
@@ -541,15 +460,13 @@ export default function TodayCalendarWidget({ variant, searchQuery = "", classNa
 
       <EventModal
         isOpen={isModalOpen}
-        onClose={() => {
-          setIsModalOpen(false);
-          setIsFromTask(false);
-        }}
+        onClose={() => setIsModalOpen(false)}
         onSave={handleSaveEvent}
         onDelete={handleDeleteEvent}
         initialEvent={selectedEvent}
         defaultTitle={defaultModalTitle}
-        showDayPreview={variant === "tasks" && isFromTask}
+        showDayPreview={true}
+        seedEvents={rawEvents}
       />
     </>
   );

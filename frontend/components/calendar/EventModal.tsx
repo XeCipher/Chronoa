@@ -16,9 +16,16 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  SlidersHorizontal,
 } from "lucide-react";
 import { CalendarEvent } from "@/types/app.types";
 import { getAllDayDateRange } from "@/lib/calendarTime";
+import {
+  expandRecurringEvents,
+  fetchCalendarEventsForRange,
+  getActiveCalendarUserId,
+  getBaseRepeatPattern,
+} from "@/lib/calendarRecurrence";
 import { useUiStore } from "@/store/uiStore";
 import { supabase } from "@/lib/supabase";
 import CustomDateTimePicker from "./CustomDateTimePicker";
@@ -38,6 +45,7 @@ interface Props {
   defaultBaseDate?: Date | null;
   defaultTitle?: string;
   showDayPreview?: boolean;
+  seedEvents?: CalendarEvent[];
 }
 
 const PREVIEW_EVENT_COLORS: Record<string, string> = {
@@ -87,7 +95,7 @@ const getEventRecencyMs = (event: CalendarEvent, endOfTodayMs: number): number =
     return startMs <= endOfTodayMs ? startMs : 0;
   }
 
-  // Recurring instances pre-generated up to +1 year should rank by series creation/last edit
+  // Recurring rules rank by last edit time
   if (event.series_id) {
     return updatedMs;
   }
@@ -150,7 +158,8 @@ export default function EventModal({
   dragTimeRange,
   defaultBaseDate,
   defaultTitle,
-  showDayPreview = false,
+  showDayPreview = true,
+  seedEvents,
 }: Props) {
   const { showConfirmDialog } = useUiStore();
 
@@ -168,9 +177,11 @@ export default function EventModal({
   const [repeatSelect, setRepeatSelect] = useState("none");
   const [customDays, setCustomDays] = useState<number[]>([]);
 
-  // Desktop split-pane day preview state (Task -> Add to Calendar)
-  const [previewEvents, setPreviewEvents] = useState<CalendarEvent[]>([]);
+  // Day preview state (laptop split pane + phone Schedule tab)
+  const [rawPreviewEvents, setRawPreviewEvents] = useState<CalendarEvent[]>([]);
+  const [loadedPreviewDayKey, setLoadedPreviewDayKey] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [mobileTab, setMobileTab] = useState<"details" | "schedule">("details");
   const [liveDraftGesture, setLiveDraftGesture] = useState<{
     start: Date;
     end: Date;
@@ -178,13 +189,20 @@ export default function EventModal({
   } | null>(null);
   const [previewScrollKey, setPreviewScrollKey] = useState(0);
 
+  // Track baseline timestamps/repeat pattern so Escape detects drags & edits reliably
+  const initialSnapshotRef = useRef<{
+    startMs: number;
+    endMs: number;
+    repeatPattern: string;
+  } | null>(null);
+
   // Autocomplete Recommendations State
   const [recommendations, setRecommendations] = useState<any[]>([]);
   const [showRecommendations, setShowRecommendations] = useState(false);
   const titleContainerRef = useRef<HTMLDivElement>(null);
   const titleTextareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const isPreviewEnabled = Boolean(showDayPreview && !initialEvent && !isReadOnly);
+  const isPreviewEnabled = Boolean(showDayPreview && !isReadOnly);
 
   useEffect(() => {
     if (isOpen) {
@@ -193,6 +211,7 @@ export default function EventModal({
       document.body.style.overflow = "";
       setShowRecommendations(false);
       setLiveDraftGesture(null);
+      setMobileTab("details");
     }
     return () => {
       document.body.style.overflow = "";
@@ -214,9 +233,20 @@ export default function EventModal({
       titleTextareaRef.current.style.height = "auto";
       titleTextareaRef.current.style.height = `${titleTextareaRef.current.scrollHeight}px`;
     }
-  }, [title, isOpen]);
+  }, [title, isOpen, mobileTab]);
 
-  // Fetch existing events for the selected preview date so conflicts and open gaps stay accurate
+  // Seed preview immediately from parent cache so slow networks never flash an empty day
+  useEffect(() => {
+    if (isOpen && isPreviewEnabled) {
+      if (seedEvents && seedEvents.length > 0 && loadedPreviewDayKey === null) {
+        setRawPreviewEvents(seedEvents);
+      }
+    } else if (!isOpen) {
+      setLoadedPreviewDayKey(null);
+    }
+  }, [isOpen, isPreviewEnabled, seedEvents, loadedPreviewDayKey]);
+
+  // Fetch existing + recurring events for the selected preview date
   const previewDayKey = format(startTime, "yyyy-MM-dd");
   useEffect(() => {
     if (!isOpen || !isPreviewEnabled) return;
@@ -225,43 +255,22 @@ export default function EventModal({
 
     const loadDayEvents = async () => {
       setIsPreviewLoading(true);
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user || cancelled) {
+      const userId = await getActiveCalendarUserId();
+      if (!userId || cancelled) {
         if (!cancelled) setIsPreviewLoading(false);
         return;
       }
 
       const dayStart = startOfDay(new Date(`${previewDayKey}T00:00:00`));
       const dayEnd = endOfDay(dayStart);
-      // Pad bounds so all-day events saved in other timezones still arrive for local normalization
-      const queryStart = new Date(dayStart.getTime() - 14 * 60 * 60 * 1000);
-      const queryEnd = new Date(dayEnd.getTime() + 14 * 60 * 60 * 1000);
 
-      const [sourcesRes, eventsRes] = await Promise.all([
-        supabase.from("calendar_sources").select("id, is_active").eq("user_id", user.id),
-        supabase
-          .from("calendar_events")
-          .select("*")
-          .eq("user_id", user.id)
-          .gte("end_time", queryStart.toISOString())
-          .lte("start_time", queryEnd.toISOString()),
-      ]);
-
+      const { events: fetched, error } = await fetchCalendarEventsForRange(userId, dayStart, dayEnd);
       if (cancelled) return;
 
-      const inactiveSourceIds = new Set(
-        ((sourcesRes.data || []) as { id: string; is_active?: boolean | null }[])
-          .filter((s) => s.is_active === false)
-          .map((s) => s.id)
-      );
-
-      const validEvents = ((eventsRes.data || []) as CalendarEvent[]).filter(
-        (ev) => !ev.source_id || !inactiveSourceIds.has(ev.source_id)
-      );
-
-      setPreviewEvents(validEvents);
+      if (!error) {
+        setRawPreviewEvents(fetched);
+        setLoadedPreviewDayKey(previewDayKey);
+      }
       setIsPreviewLoading(false);
     };
 
@@ -282,10 +291,8 @@ export default function EventModal({
     let cancelled = false;
 
     const fetchRecs = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user || cancelled) return;
+      const userId = await getActiveCalendarUserId();
+      if (!userId || cancelled) return;
 
       const escapedTitle = cleanTitle.replace(/[\\%_]/g, "\\$&");
       const pattern = `%${escapedTitle}%`;
@@ -297,7 +304,7 @@ export default function EventModal({
         const query = supabase
           .from("calendar_events")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .ilike("title", pattern);
         if (orderByUpdated) {
           return query.order("updated_at", { ascending: false }).order("created_at", { ascending: false }).limit(200);
@@ -310,7 +317,7 @@ export default function EventModal({
         supabase
           .from("calendar_events")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .ilike("title", pattern)
           .lte("start_time", endOfTodayIso)
           .order("start_time", { ascending: false })
@@ -318,16 +325,16 @@ export default function EventModal({
         supabase
           .from("calendar_events")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .ilike("title", pattern)
           .gt("start_time", endOfTodayIso)
           .order("start_time", { ascending: true })
           .limit(100),
-        supabase.from("calendar_sources").select("id, is_active").eq("user_id", user.id),
+        supabase.from("calendar_sources").select("id, is_active").eq("user_id", userId),
         supabase
           .from("tasks")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", userId)
           .eq("is_completed", true)
           .is("deleted_at", null)
           .ilike("title", pattern)
@@ -409,20 +416,27 @@ export default function EventModal({
 
   useEffect(() => {
     if (isOpen) {
+      setMobileTab("details");
+
       if (initialEvent) {
         setTitle(initialEvent.title);
         setDescription(initialEvent.description || "");
         setLocation(initialEvent.location || "");
         setMeetingUrl(initialEvent.meeting_url || "");
         setIsAllDay(initialEvent.is_all_day);
+
+        let initStart: Date;
+        let initEnd: Date;
         if (initialEvent.is_all_day) {
           const { startDay, endDay } = getAllDayDateRange(initialEvent.start_time, initialEvent.end_time);
-          setStartTime(startDay);
-          setEndTime(endOfDay(endDay));
+          initStart = startDay;
+          initEnd = endOfDay(endDay);
         } else {
-          setStartTime(new Date(initialEvent.start_time));
-          setEndTime(new Date(initialEvent.end_time));
+          initStart = new Date(initialEvent.start_time);
+          initEnd = new Date(initialEvent.end_time);
         }
+        setStartTime(initStart);
+        setEndTime(initEnd);
         setColor(initialEvent.color || "amber");
         setIsReadOnly(initialEvent.is_readonly || false);
 
@@ -439,17 +453,25 @@ export default function EventModal({
           setSourceName(null);
         }
 
-        const pattern = initialEvent.series_id ? initialEvent.repeat_pattern || "none" : "none";
-        if (pattern.startsWith("custom:")) {
+        const basePattern = initialEvent.series_id
+          ? getBaseRepeatPattern(initialEvent.repeat_pattern)
+          : "none";
+        if (basePattern.startsWith("custom:")) {
           setRepeatSelect("custom");
-          setCustomDays(pattern.split(":")[1].split(",").map(Number));
+          setCustomDays(basePattern.split(":")[1].split(",").map(Number));
         } else {
-          setRepeatSelect(pattern);
+          setRepeatSelect(basePattern);
           const customBaseDate = initialEvent.is_all_day
             ? getAllDayDateRange(initialEvent.start_time, initialEvent.end_time).startDay
             : new Date(initialEvent.start_time);
           setCustomDays([customBaseDate.getDay()]);
         }
+
+        initialSnapshotRef.current = {
+          startMs: initStart.getTime(),
+          endMs: initEnd.getTime(),
+          repeatPattern: basePattern,
+        };
       } else {
         setTitle(defaultTitle || "");
         setDescription("");
@@ -461,45 +483,80 @@ export default function EventModal({
         setIsReadOnly(false);
         setSourceName(null);
 
+        let initStart: Date;
+        let initEnd: Date;
+
         if (dragTimeRange) {
-          setStartTime(dragTimeRange.start);
-          setEndTime(dragTimeRange.end);
+          initStart = dragTimeRange.start;
+          initEnd = dragTimeRange.end;
           setCustomDays([dragTimeRange.start.getDay()]);
         } else {
-          const start = new Date();
+          initStart = new Date();
 
           if (defaultBaseDate) {
             const isTodayBase =
-              start.getFullYear() === defaultBaseDate.getFullYear() &&
-              start.getMonth() === defaultBaseDate.getMonth() &&
-              start.getDate() === defaultBaseDate.getDate();
-            if (!isTodayBase) start.setFullYear(defaultBaseDate.getFullYear(), defaultBaseDate.getMonth(), defaultBaseDate.getDate());
+              initStart.getFullYear() === defaultBaseDate.getFullYear() &&
+              initStart.getMonth() === defaultBaseDate.getMonth() &&
+              initStart.getDate() === defaultBaseDate.getDate();
+            if (!isTodayBase) {
+              initStart.setFullYear(
+                defaultBaseDate.getFullYear(),
+                defaultBaseDate.getMonth(),
+                defaultBaseDate.getDate()
+              );
+            }
           }
 
-          const m = start.getMinutes();
-          if (m < 30) start.setMinutes(30, 0, 0);
+          const m = initStart.getMinutes();
+          if (m < 30) initStart.setMinutes(30, 0, 0);
           else {
-            start.setHours(start.getHours() + 1);
-            start.setMinutes(0, 0, 0);
+            initStart.setHours(initStart.getHours() + 1);
+            initStart.setMinutes(0, 0, 0);
           }
 
-          const end = new Date(start);
-          end.setHours(start.getHours() + 1);
-          setStartTime(start);
-          setEndTime(end);
-          setCustomDays([start.getDay()]);
+          initEnd = new Date(initStart);
+          initEnd.setHours(initStart.getHours() + 1);
+          setCustomDays([initStart.getDay()]);
         }
-        setPreviewScrollKey((k) => k + 1);
+
+        setStartTime(initStart);
+        setEndTime(initEnd);
+        initialSnapshotRef.current = {
+          startMs: initStart.getTime(),
+          endMs: initEnd.getTime(),
+          repeatPattern: "none",
+        };
       }
+      setPreviewScrollKey((k) => k + 1);
     }
   }, [isOpen, initialEvent, dragTimeRange, defaultBaseDate, defaultTitle]);
 
-  const isEndTimeInvalid = isAllDay ? endTime < startTime : endTime <= startTime;
+  const isEndTimeInvalid = isAllDay
+    ? startOfDay(endTime) < startOfDay(startTime)
+    : endTime <= startTime;
+
+  const getFinalRepeatPattern = () => {
+    if (repeatSelect === "custom") {
+      if (customDays.length === 0) return "none";
+      return `custom:${customDays.join(",")}`;
+    }
+    return repeatSelect;
+  };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && isOpen) {
         e.preventDefault();
+
+        const snap = initialSnapshotRef.current;
+        const currRepeat = repeatSelect === "custom"
+          ? (customDays.length === 0 ? "none" : `custom:${customDays.join(",")}`)
+          : repeatSelect;
+        const timeChanged = snap
+          ? Math.abs(startTime.getTime() - snap.startMs) > 1000 ||
+            Math.abs(endTime.getTime() - snap.endMs) > 1000
+          : false;
+        const repeatChanged = snap ? currRepeat !== snap.repeatPattern : false;
 
         let hasChanges = false;
         if (!initialEvent) {
@@ -507,7 +564,9 @@ export default function EventModal({
             title.trim() !== (defaultTitle || "") ||
             description.trim() !== "" ||
             location.trim() !== "" ||
-            meetingUrl.trim() !== "";
+            meetingUrl.trim() !== "" ||
+            timeChanged ||
+            repeatChanged;
         } else {
           hasChanges =
             title !== initialEvent.title ||
@@ -515,6 +574,8 @@ export default function EventModal({
             location !== (initialEvent.location || "") ||
             meetingUrl !== (initialEvent.meeting_url || "") ||
             isAllDay !== initialEvent.is_all_day ||
+            timeChanged ||
+            repeatChanged ||
             (!isReadOnly && color !== (initialEvent.color || "amber"));
         }
 
@@ -534,7 +595,41 @@ export default function EventModal({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, initialEvent, title, description, location, meetingUrl, isAllDay, color, isReadOnly, onClose, showConfirmDialog, defaultTitle]);
+  }, [
+    isOpen,
+    initialEvent,
+    title,
+    description,
+    location,
+    meetingUrl,
+    isAllDay,
+    color,
+    isReadOnly,
+    startTime,
+    endTime,
+    repeatSelect,
+    customDays,
+    onClose,
+    showConfirmDialog,
+    defaultTitle,
+  ]);
+
+  // Expand raw preview events for the active day (excluding the event currently being edited)
+  const previewDayEvents = useMemo(() => {
+    if (!isPreviewEnabled) return [];
+    const dayStart = startOfDay(startTime);
+    const dayEnd = endOfDay(dayStart);
+    const sourceRaw =
+      loadedPreviewDayKey === previewDayKey
+        ? rawPreviewEvents
+        : seedEvents && seedEvents.length > 0
+        ? seedEvents
+        : rawPreviewEvents;
+
+    return expandRecurringEvents(sourceRaw, dayStart, dayEnd).filter(
+      (ev) => !initialEvent || ev.id !== initialEvent.id
+    );
+  }, [isPreviewEnabled, startTime, loadedPreviewDayKey, previewDayKey, rawPreviewEvents, seedEvents, initialEvent]);
 
   // Live overlap detection reflects either the committed draft or active pointer drag/resize
   const draftCheckStart = liveDraftGesture?.start ?? startTime;
@@ -543,8 +638,8 @@ export default function EventModal({
 
   const conflictingEvents = useMemo(() => {
     if (!isPreviewEnabled || draftCheckAllDay || draftCheckEnd <= draftCheckStart) return [];
-    return getTimedOverlaps(draftCheckStart, draftCheckEnd, previewEvents);
-  }, [isPreviewEnabled, draftCheckAllDay, draftCheckStart, draftCheckEnd, previewEvents]);
+    return getTimedOverlaps(draftCheckStart, draftCheckEnd, previewDayEvents);
+  }, [isPreviewEnabled, draftCheckAllDay, draftCheckStart, draftCheckEnd, previewDayEvents]);
 
   const draftPreviewEvent = useMemo<DraftPreviewEvent | null>(() => {
     if (!isPreviewEnabled) return null;
@@ -604,14 +699,6 @@ export default function EventModal({
   const toggleCustomDay = (dayId: number) => {
     if (isReadOnly) return;
     setCustomDays((prev) => (prev.includes(dayId) ? prev.filter((d) => d !== dayId) : [...prev, dayId].sort()));
-  };
-
-  const getFinalRepeatPattern = () => {
-    if (repeatSelect === "custom") {
-      if (customDays.length === 0) return "none";
-      return `custom:${customDays.join(",")}`;
-    }
-    return repeatSelect;
   };
 
   const handleToggleAllDay = () => {
@@ -682,23 +769,17 @@ export default function EventModal({
   };
 
   const shiftPreviewDay = (daysDelta: number) => {
-    const nextStart = addDays(startTime, daysDelta);
-    const nextEnd = addDays(endTime, daysDelta);
-    setStartTime(nextStart);
-    setEndTime(nextEnd);
+    setStartTime((prev) => addDays(prev, daysDelta));
+    setEndTime((prev) => addDays(prev, daysDelta));
   };
 
   const jumpPreviewToToday = () => {
     const today = new Date();
-    const nextStart = new Date(startTime);
-    const nextEnd = new Date(endTime);
     const dayDiff = Math.round(
       (startOfDay(today).getTime() - startOfDay(startTime).getTime()) / (1000 * 60 * 60 * 24)
     );
-    nextStart.setDate(nextStart.getDate() + dayDiff);
-    nextEnd.setDate(nextEnd.getDate() + dayDiff);
-    setStartTime(nextStart);
-    setEndTime(nextEnd);
+    setStartTime((prev) => addDays(prev, dayDiff));
+    setEndTime((prev) => addDays(prev, dayDiff));
     setPreviewScrollKey((k) => k + 1);
   };
 
@@ -714,7 +795,6 @@ export default function EventModal({
 
       const recStart = new Date(rec.start_time);
       const recEnd = new Date(rec.end_time);
-
       const newStart = new Date(startTime);
 
       if (rec.is_all_day) {
@@ -826,95 +906,105 @@ export default function EventModal({
   const firstConflict = conflictingEvents[0];
   const isPreviewToday = isToday(startTime);
 
+  const renderPreviewHeader = (compactMobile = false) => (
+    <div
+      className={`${
+        compactMobile ? "px-4 py-3" : "px-5 py-4"
+      } border-b border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0]/60 dark:bg-[#222]/50 shrink-0 space-y-2.5`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div
+            className={`text-[10px] font-bold uppercase tracking-widest leading-none mb-1 ${
+              isPreviewToday ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#b0ad9a] dark:text-[#7a7a7a]"
+            }`}
+          >
+            {format(startTime, "EEEE")}
+          </div>
+          <div className="font-serif text-xl text-[#3d3b33] dark:text-[#f0f0f0] leading-none truncate">
+            {format(startTime, "MMMM d, yyyy")}
+          </div>
+        </div>
+
+        <div className="flex items-center bg-white dark:bg-[#1a1a1a] rounded-full p-0.5 border border-[#e0ddd5] dark:border-[#333] shadow-sm shrink-0">
+          <button
+            type="button"
+            onClick={() => shiftPreviewDay(-1)}
+            aria-label="Previous day"
+            className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
+          >
+            <ChevronLeft size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={jumpPreviewToToday}
+            className={`px-2 text-[9px] font-bold uppercase tracking-widest transition-colors ${
+              isPreviewToday
+                ? "text-[#c2956e] dark:text-[#d1a784]"
+                : "text-[#3d3b33] dark:text-[#f0f0f0] hover:text-[#c2956e]"
+            }`}
+          >
+            Today
+          </button>
+          <button
+            type="button"
+            onClick={() => shiftPreviewDay(1)}
+            aria-label="Next day"
+            className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
+          >
+            <ChevronRight size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        {draftCheckAllDay ? (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#ebe8e2]/80 dark:bg-[#2a2a2a] text-[#888] dark:text-[#a0a0a0]">
+            <CalendarIcon size={11} /> All-day event
+          </span>
+        ) : conflictingEvents.length > 0 && firstConflict ? (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100/90 dark:bg-amber-900/35 text-amber-800 dark:text-amber-200 border border-amber-300/70 dark:border-amber-700/60 max-w-full truncate">
+            <AlertTriangle size={11} className="shrink-0" />
+            <span className="truncate">
+              Overlaps {firstConflict.title} (
+              {formatTimeRange(new Date(firstConflict.start_time), new Date(firstConflict.end_time))})
+              {conflictingEvents.length > 1 ? ` +${conflictingEvents.length - 1}` : ""}
+            </span>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#7ca982]/15 text-[#4e7354] dark:text-[#9ad0a2]">
+            <CheckCircle2 size={11} /> No conflicts
+          </span>
+        )}
+
+        {isPreviewLoading && (
+          <span className="text-[9px] font-bold uppercase tracking-widest text-[#b0ad9a] animate-pulse shrink-0">
+            Syncing...
+          </span>
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <div className="fixed inset-0 z-[500] flex items-center justify-center px-4 bg-black/40 dark:bg-black/60 backdrop-blur-sm animate-fade-in">
+    <div className="fixed inset-0 z-[500] flex items-center justify-center px-3 sm:px-4 bg-black/40 dark:bg-black/60 backdrop-blur-sm animate-fade-in">
       <div
-        className={`bg-[#f7f5f0] dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[2.5rem] w-full shadow-2xl animate-fade-up flex flex-col max-h-[90vh] overflow-hidden transition-[max-width] ${
-          isPreviewEnabled ? "max-w-xl lg:max-w-5xl lg:h-[82vh]" : "max-w-xl"
+        className={`bg-[#f7f5f0] dark:bg-[#1a1a1a] border border-[#e0ddd5] dark:border-[#333] rounded-[2rem] sm:rounded-[2.5rem] w-full shadow-2xl animate-fade-up flex flex-col max-h-[90dvh] overflow-hidden transition-[max-width] ${
+          isPreviewEnabled
+            ? `max-w-xl lg:max-w-5xl lg:h-[82vh] ${mobileTab === "schedule" ? "h-[86dvh]" : ""}`
+            : "max-w-xl"
         }`}
       >
         <div className="flex flex-1 min-h-0 flex-row w-full overflow-hidden">
-          {/* Desktop Left Day Preview Pane (only when scheduling from Tasks) */}
+          {/* Desktop Left Day Preview Pane */}
           {isPreviewEnabled && (
             <aside className="hidden lg:flex lg:w-[44%] xl:w-[42%] shrink-0 flex-col border-r border-[#e0ddd5] dark:border-[#2a2a2a] bg-white dark:bg-[#1a1a1a] min-h-0 overflow-hidden">
-              <div className="px-5 py-4 border-b border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0]/60 dark:bg-[#222]/50 shrink-0 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div
-                      className={`text-[10px] font-bold uppercase tracking-widest leading-none mb-1 ${
-                        isPreviewToday ? "text-[#c2956e] dark:text-[#d1a784]" : "text-[#b0ad9a] dark:text-[#7a7a7a]"
-                      }`}
-                    >
-                      {format(startTime, "EEEE")}
-                    </div>
-                    <div className="font-serif text-xl text-[#3d3b33] dark:text-[#f0f0f0] leading-none truncate">
-                      {format(startTime, "MMMM d, yyyy")}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center bg-white dark:bg-[#1a1a1a] rounded-full p-0.5 border border-[#e0ddd5] dark:border-[#333] shadow-sm shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => shiftPreviewDay(-1)}
-                      aria-label="Previous day"
-                      className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
-                    >
-                      <ChevronLeft size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={jumpPreviewToToday}
-                      className={`px-2 text-[9px] font-bold uppercase tracking-widest transition-colors ${
-                        isPreviewToday
-                          ? "text-[#c2956e] dark:text-[#d1a784]"
-                          : "text-[#3d3b33] dark:text-[#f0f0f0] hover:text-[#c2956e]"
-                      }`}
-                    >
-                      Today
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => shiftPreviewDay(1)}
-                      aria-label="Next day"
-                      className="p-1.5 text-[#888] hover:text-[#3d3b33] dark:hover:text-white transition-colors rounded-full"
-                    >
-                      <ChevronRight size={14} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  {draftCheckAllDay ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#ebe8e2]/80 dark:bg-[#2a2a2a] text-[#888] dark:text-[#a0a0a0]">
-                      <CalendarIcon size={11} /> All-day event
-                    </span>
-                  ) : conflictingEvents.length > 0 && firstConflict ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100/90 dark:bg-amber-900/35 text-amber-800 dark:text-amber-200 border border-amber-300/70 dark:border-amber-700/60 max-w-full truncate">
-                      <AlertTriangle size={11} className="shrink-0" />
-                      <span className="truncate">
-                        Overlaps {firstConflict.title} (
-                        {formatTimeRange(new Date(firstConflict.start_time), new Date(firstConflict.end_time))})
-                        {conflictingEvents.length > 1 ? ` +${conflictingEvents.length - 1}` : ""}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#7ca982]/15 text-[#4e7354] dark:text-[#9ad0a2]">
-                      <CheckCircle2 size={11} /> No conflicts
-                    </span>
-                  )}
-
-                  {isPreviewLoading && (
-                    <span className="text-[9px] font-bold uppercase tracking-widest text-[#b0ad9a] animate-pulse shrink-0">
-                      Syncing...
-                    </span>
-                  )}
-                </div>
-              </div>
+              {renderPreviewHeader(false)}
 
               <div className="flex-1 min-h-0 flex flex-col">
                 <TimeGridCalendar
                   currentDate={startOfDay(startTime)}
-                  events={previewEvents}
+                  events={previewDayEvents}
                   onEventClick={() => {}}
                   eventColors={PREVIEW_EVENT_COLORS}
                   daysCount={1}
@@ -936,11 +1026,11 @@ export default function EventModal({
             </aside>
           )}
 
-          {/* Right Form Pane (Existing modal flow) */}
+          {/* Right Form Pane (plus mobile Schedule tab switcher) */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
             <header
-              className={`px-6 py-5 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1e1e1e] shrink-0 ${
-                isPreviewEnabled ? "rounded-t-[2.5rem] lg:rounded-tl-none" : "rounded-t-[2.5rem]"
+              className={`px-5 sm:px-6 py-4 sm:py-5 border-b border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-between items-center bg-white dark:bg-[#1e1e1e] shrink-0 ${
+                isPreviewEnabled ? "rounded-t-[2rem] sm:rounded-t-[2.5rem] lg:rounded-tl-none" : "rounded-t-[2rem] sm:rounded-t-[2.5rem]"
               }`}
             >
               <div className="flex flex-col gap-0.5">
@@ -971,7 +1061,82 @@ export default function EventModal({
               </div>
             </header>
 
-            <div className="p-6 md:p-8 overflow-y-auto no-scrollbar space-y-5 flex-1 min-h-0 w-full relative">
+            {/* Mobile/Tablet segmented switcher for Details vs visual Schedule */}
+            {isPreviewEnabled && (
+              <div className="lg:hidden px-4 py-2.5 bg-[#f7f5f0] dark:bg-[#1a1a1a] border-b border-[#e0ddd5] dark:border-[#2a2a2a] shrink-0">
+                <div className="flex bg-[#ebe8e2]/65 dark:bg-[#252525] p-1 rounded-xl border border-[#e0ddd5] dark:border-[#333]">
+                  <button
+                    type="button"
+                    onClick={() => setMobileTab("details")}
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${
+                      mobileTab === "details"
+                        ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
+                        : "text-[#888]"
+                    }`}
+                  >
+                    <SlidersHorizontal size={12} />
+                    <span>Details</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileTab("schedule");
+                      setPreviewScrollKey((k) => k + 1);
+                    }}
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${
+                      mobileTab === "schedule"
+                        ? "bg-white dark:bg-[#333] text-[#c2956e] dark:text-[#d1a784] shadow-sm"
+                        : "text-[#888]"
+                    }`}
+                  >
+                    <CalendarIcon size={12} />
+                    <span>Schedule</span>
+                    {!draftCheckAllDay && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          conflictingEvents.length > 0 ? "bg-amber-500" : "bg-[#7ca982]"
+                        }`}
+                      />
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Mobile/Tablet Interactive Schedule Tab */}
+            {isPreviewEnabled && mobileTab === "schedule" && (
+              <div className="lg:hidden flex-1 min-h-0 flex flex-col bg-white dark:bg-[#1a1a1a] overflow-hidden">
+                {renderPreviewHeader(true)}
+                <div className="flex-1 min-h-0 flex flex-col">
+                  <TimeGridCalendar
+                    currentDate={startOfDay(startTime)}
+                    events={previewDayEvents}
+                    onEventClick={() => {}}
+                    eventColors={PREVIEW_EVENT_COLORS}
+                    daysCount={1}
+                    draftEvent={draftPreviewEvent}
+                    onDraftChange={handleDraftChangeFromPreview}
+                    onDraftGestureChange={setLiveDraftGesture}
+                    readonlyExisting
+                    hideHeader
+                    compact
+                    targetScrollTime={startTime.toISOString()}
+                    scrollBehavior="auto"
+                    scrollTriggerKey={previewScrollKey}
+                  />
+                </div>
+                <div className="px-3 py-2 border-t border-[#e0ddd5] dark:border-[#2a2a2a] bg-[#f7f5f0]/50 dark:bg-[#1e1e1e] text-[10px] text-[#888] dark:text-[#7a7a7a] font-medium text-center shrink-0">
+                  Hold block to move · Drag handles to resize · Tap slot to place
+                </div>
+              </div>
+            )}
+
+            {/* Details Form Body */}
+            <div
+              className={`${
+                isPreviewEnabled && mobileTab === "schedule" ? "hidden lg:block" : "block"
+              } p-5 sm:p-6 md:p-8 overflow-y-auto no-scrollbar space-y-5 flex-1 min-h-0 w-full relative`}
+            >
               <div className="flex items-center justify-between gap-3 w-full relative" ref={titleContainerRef}>
                 <textarea
                   ref={titleTextareaRef}
@@ -987,7 +1152,9 @@ export default function EventModal({
                   onFocus={() => setShowRecommendations(true)}
                   disabled={isReadOnly}
                   className={`flex-1 min-w-0 w-full text-2xl sm:text-3xl font-serif outline-none resize-none no-scrollbar placeholder:text-[#c4c0b8] dark:placeholder:text-[#555] transition-colors ${
-                    isReadOnly ? "bg-transparent text-[#3d3b33] dark:text-white cursor-default" : "bg-transparent text-[#3d3b33] dark:text-white"
+                    isReadOnly
+                      ? "bg-transparent text-[#3d3b33] dark:text-white cursor-default"
+                      : "bg-transparent text-[#3d3b33] dark:text-white"
                   }`}
                   style={{ maxHeight: "150px" }}
                 />
@@ -1059,6 +1226,7 @@ export default function EventModal({
                       label="Ends"
                       minDate={startTime}
                       align="right"
+                      showDurationChips={!isAllDay}
                     />
                     {isEndTimeInvalid && !isReadOnly && (
                       <span className="absolute -bottom-4 left-1 text-[9px] text-red-500 font-bold uppercase tracking-widest animate-fade-in">
@@ -1067,6 +1235,47 @@ export default function EventModal({
                     )}
                   </div>
                 </div>
+
+                {/* Clickable mobile status bar to jump right to the interactive Schedule timeline */}
+                {isPreviewEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileTab("schedule");
+                      setPreviewScrollKey((k) => k + 1);
+                    }}
+                    className={`lg:hidden w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-left transition-colors ${
+                      !draftCheckAllDay && conflictingEvents.length > 0 && firstConflict
+                        ? "bg-amber-50/90 dark:bg-amber-900/25 border-amber-300/70 dark:border-amber-700/60 text-amber-800 dark:text-amber-200"
+                        : "bg-white dark:bg-[#252525] border-[#e0ddd5] dark:border-[#333] text-[#4e7354] dark:text-[#9ad0a2]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0 text-xs font-semibold">
+                      {!draftCheckAllDay && conflictingEvents.length > 0 && firstConflict ? (
+                        <>
+                          <AlertTriangle size={14} className="shrink-0" />
+                          <span className="truncate">
+                            Overlaps {firstConflict.title}
+                            {conflictingEvents.length > 1 ? ` +${conflictingEvents.length - 1}` : ""}
+                          </span>
+                        </>
+                      ) : draftCheckAllDay ? (
+                        <>
+                          <CalendarIcon size={14} className="shrink-0 text-[#888]" />
+                          <span className="truncate text-[#888] dark:text-[#a0a0a0]">All-day event</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 size={14} className="shrink-0" />
+                          <span className="truncate">No conflicts on this day</span>
+                        </>
+                      )}
+                    </span>
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-[#c2956e] dark:text-[#d1a784] shrink-0">
+                      View day
+                    </span>
+                  </button>
+                )}
 
                 <div className={`flex flex-col gap-1.5 relative w-full pt-1 ${isReadOnly ? "pointer-events-none opacity-80" : ""}`}>
                   <span className="text-[10px] font-bold uppercase tracking-widest text-[#888] ml-1">Repeat</span>
@@ -1095,6 +1304,7 @@ export default function EventModal({
                   >
                     {DAYS_OF_WEEK.map((day) => (
                       <button
+                        type="button"
                         key={day.id}
                         disabled={isReadOnly}
                         onClick={() => toggleCustomDay(day.id)}
@@ -1173,17 +1383,19 @@ export default function EventModal({
 
             {!isReadOnly && (
               <footer
-                className={`px-6 py-5 border-t border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-end gap-3 bg-white dark:bg-[#1e1e1e] shrink-0 ${
-                  isPreviewEnabled ? "rounded-b-[2.5rem] lg:rounded-bl-none" : "rounded-b-[2.5rem]"
+                className={`px-5 sm:px-6 py-4 sm:py-5 border-t border-[#e0ddd5] dark:border-[#2a2a2a] flex justify-end gap-3 bg-white dark:bg-[#1e1e1e] shrink-0 ${
+                  isPreviewEnabled ? "rounded-b-[2rem] sm:rounded-b-[2.5rem] lg:rounded-bl-none" : "rounded-b-[2rem] sm:rounded-b-[2.5rem]"
                 }`}
               >
                 <button
+                  type="button"
                   onClick={onClose}
                   className="px-5 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-[#888] hover:bg-gray-50 dark:hover:bg-[#2a2a2a] hover:text-[#3d3b33] dark:hover:text-white transition-colors"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={handleSaveWrapper}
                   disabled={!title.trim() || isEndTimeInvalid}
                   className="px-6 py-2.5 rounded-xl font-bold text-[11px] uppercase tracking-widest text-white bg-[#c2956e] hover:bg-[#b0855f] disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-colors"

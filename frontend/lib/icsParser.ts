@@ -3,6 +3,7 @@ import { addDays } from "date-fns";
 import { CalendarEvent } from "@/types/app.types";
 import { supabase } from "@/lib/supabase";
 import { getAllDayDateRange } from "@/lib/calendarTime";
+import { parseRepeatRule } from "@/lib/calendarRecurrence";
 
 const unescapeICSText = (value: string) =>
   value
@@ -10,6 +11,15 @@ const unescapeICSText = (value: string) =>
     .replace(/\\,/g, ",")
     .replace(/\\;/g, ";")
     .replace(/\\\\/g, "\\");
+
+const escapeICSText = (value: string) =>
+  value
+    .replace(/\\/g, "\\\\")
+    .replace(/\r?\n/g, "\\n")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,");
+
+const ICS_DAY_CODES = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 
 const WINDOWS_TO_IANA: Record<string, string> = {
   "UTC": "UTC",
@@ -196,7 +206,7 @@ export function parseICS(icsText: string, color: string, userId: string, sourceI
       inAlarm = false;
     } else if (line.startsWith("END:VEVENT") && currentEvent) {
       if (currentEvent.start_time) {
-        if (!currentEvent.end_time) {
+        if (!currentEvent.end_time || currentEvent.end_time < currentEvent.start_time) {
           const end = new Date(currentEvent.start_time);
           if (currentEvent.is_all_day) {
             end.setDate(end.getDate() + 1);
@@ -292,9 +302,48 @@ export function exportICS(events: CalendarEvent[]): string {
       ics += `DTEND:${formatDate(end, false)}\n`;
     }
 
-    if (e.title) ics += `SUMMARY:${e.title}\n`;
-    if (e.description) ics += `DESCRIPTION:${e.description.replace(/\n/g, "\\n")}\n`;
-    if (e.location) ics += `LOCATION:${e.location}\n`;
+    const rule = parseRepeatRule(e.repeat_pattern);
+    if (rule.pattern !== "none") {
+      const rruleParts: string[] = [];
+      if (rule.pattern === "daily") rruleParts.push("FREQ=DAILY");
+      else if (rule.pattern === "weekly") rruleParts.push("FREQ=WEEKLY");
+      else if (rule.pattern === "monthly") rruleParts.push("FREQ=MONTHLY");
+      else if (rule.pattern === "yearly") rruleParts.push("FREQ=YEARLY");
+      else if (rule.pattern.startsWith("custom:")) {
+        const dayNums = rule.pattern
+          .slice(7)
+          .split(",")
+          .map((n) => parseInt(n, 10))
+          .filter((n) => n >= 0 && n <= 6)
+          .map((n) => ICS_DAY_CODES[n]);
+        if (dayNums.length > 0) {
+          rruleParts.push("FREQ=WEEKLY", `BYDAY=${dayNums.join(",")}`);
+        }
+      }
+
+      if (rule.until) {
+        const cleanUntil = rule.until.replace(/-/g, "");
+        rruleParts.push(e.is_all_day ? `UNTIL=${cleanUntil}` : `UNTIL=${cleanUntil}T235959Z`);
+      }
+
+      if (rruleParts.length > 0) {
+        ics += `RRULE:${rruleParts.join(";")}\n`;
+      }
+
+      if (rule.exdates.length > 0) {
+        const exFormatted = rule.exdates.map((d) => {
+          const clean = d.replace(/-/g, "");
+          return e.is_all_day ? clean : `${clean}T000000Z`;
+        });
+        ics += e.is_all_day
+          ? `EXDATE;VALUE=DATE:${exFormatted.join(",")}\n`
+          : `EXDATE:${exFormatted.join(",")}\n`;
+      }
+    }
+
+    if (e.title) ics += `SUMMARY:${escapeICSText(e.title)}\n`;
+    if (e.description) ics += `DESCRIPTION:${escapeICSText(e.description)}\n`;
+    if (e.location) ics += `LOCATION:${escapeICSText(e.location)}\n`;
 
     ics += "END:VEVENT\n";
   }
@@ -303,21 +352,32 @@ export function exportICS(events: CalendarEvent[]): string {
   return ics;
 }
 
+export interface ExternalSyncResult {
+  errors: string[];
+  didSync: boolean;
+}
+
 // In-memory locks and caches to prevent repetitive fetching & UI clears
 const syncRecord: Record<string, number> = {};
 const syncErrorsCache: Record<string, string[]> = {};
 let isSyncing = false;
 
-export async function syncExternalCalendars(userId: string, force: boolean = false): Promise<string[]> {
+export async function syncExternalCalendars(
+  userId: string,
+  force: boolean = false
+): Promise<ExternalSyncResult> {
   const failedSources: string[] = [];
-  if (isSyncing) return syncErrorsCache[userId] || [];
+  if (isSyncing) {
+    return { errors: syncErrorsCache[userId] || [], didSync: false };
+  }
 
   const now = Date.now();
-  if (!force && syncRecord[userId] && now - syncRecord[userId] < 30 * 1000) {
-    return syncErrorsCache[userId] || [];
+  if (!force && syncRecord[userId] && now - syncRecord[userId] < 60 * 1000) {
+    return { errors: syncErrorsCache[userId] || [], didSync: false };
   }
 
   isSyncing = true;
+  let didSync = false;
 
   try {
     const { data: sources } = await supabase
@@ -329,25 +389,43 @@ export async function syncExternalCalendars(userId: string, force: boolean = fal
 
     if (!sources || sources.length === 0) {
       syncErrorsCache[userId] = [];
-      return [];
+      syncRecord[userId] = Date.now();
+      return { errors: [], didSync: false };
     }
 
     for (const source of sources) {
       if (!source.url) continue;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+
       try {
-        const res = await fetch(`/api/calendar/fetch-ics?url=${encodeURIComponent(source.url)}`);
+        const res = await fetch(`/api/calendar/fetch-ics?url=${encodeURIComponent(source.url)}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
         if (!res.ok) {
           failedSources.push(source.name || "Unnamed Calendar");
           continue;
         }
 
         const icsText = await res.text();
+        // Guard against partial/truncated responses so we never wipe a valid calendar feed
+        if (!icsText.includes("BEGIN:VCALENDAR") || !icsText.includes("END:VCALENDAR")) {
+          failedSources.push(source.name || "Unnamed Calendar");
+          continue;
+        }
+
         const events = parseICS(icsText, source.color, userId, source.id);
 
-        const { data: existingData } = await supabase
+        const { data: existingData, error: existingErr } = await supabase
           .from("calendar_events")
           .select("id, title, start_time, end_time, location, description, is_all_day")
           .eq("source_id", source.id);
+
+        if (existingErr) {
+          failedSources.push(source.name || "Unnamed Calendar");
+          continue;
+        }
 
         const existingByBaseKey = new Map<string, any[]>();
         if (existingData) {
@@ -398,6 +476,7 @@ export async function syncExternalCalendars(userId: string, force: boolean = fal
           for (let i = 0; i < toDeleteIds.length; i += chunkSize) {
             await supabase.from("calendar_events").delete().in("id", toDeleteIds.slice(i, i + chunkSize));
           }
+          didSync = true;
         }
 
         if (toUpdate.length > 0) {
@@ -405,6 +484,7 @@ export async function syncExternalCalendars(userId: string, force: boolean = fal
           for (let i = 0; i < toUpdate.length; i += chunkSize) {
             await supabase.from("calendar_events").upsert(toUpdate.slice(i, i + chunkSize));
           }
+          didSync = true;
         }
 
         if (toInsert.length > 0) {
@@ -412,10 +492,13 @@ export async function syncExternalCalendars(userId: string, force: boolean = fal
           for (let i = 0; i < toInsert.length; i += chunkSize) {
             await supabase.from("calendar_events").insert(toInsert.slice(i, i + chunkSize));
           }
+          didSync = true;
         }
       } catch (e) {
         console.error(`Failed to background sync source ${source.name}`, e);
         failedSources.push(source.name || "Unnamed Calendar");
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
 
@@ -427,5 +510,5 @@ export async function syncExternalCalendars(userId: string, force: boolean = fal
     syncErrorsCache[userId] = failedSources;
   }
 
-  return failedSources;
+  return { errors: failedSources, didSync };
 }

@@ -36,7 +36,7 @@ export interface TimeGridCalendarProps {
   targetScrollTime?: string | null;
   daysCount?: number;
   scrollToNowTrigger?: number;
-  // Draft preview mode (used in EventModal when scheduling a task)
+  // Draft preview mode (used in EventModal when creating or editing events)
   draftEvent?: DraftPreviewEvent | null;
   onDraftChange?: (newStart: Date, newEnd: Date, newIsAllDay?: boolean) => void;
   onDraftGestureChange?: (draft: { start: Date; end: Date; isAllDay: boolean } | null) => void;
@@ -54,7 +54,7 @@ const SNAP_MINUTES = 15;
 const MIN_DURATION_MINUTES = 15;
 const MINUTES_IN_DAY = 1440;
 const DRAG_THRESHOLD_PX = 5;
-const TOUCH_LONG_PRESS_MS = 260;
+const TOUCH_LONG_PRESS_MS = 240;
 
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
@@ -314,10 +314,10 @@ export default function TimeGridCalendar({
     return () => clearInterval(timer);
   }, []);
 
-  // Scroll to target time on mount or explicit trigger
+  // Scroll to target time on mount or explicit trigger (wait until container is actually visible)
   const scrollToTime = useCallback((date: Date, mode: "auto" | "smooth", durationMs = 450) => {
     const scroller = scrollRef.current;
-    if (!scroller) return;
+    if (!scroller || scroller.clientHeight <= 0) return false;
     const mins = date.getHours() * 60 + date.getMinutes();
     const target = clamp(mins * PX_PER_MINUTE - scroller.clientHeight / 2, 0, TOTAL_GRID_HEIGHT);
     if (mode === "auto") {
@@ -325,27 +325,33 @@ export default function TimeGridCalendar({
     } else {
       smoothScrollTo(scroller, target, durationMs);
     }
+    return true;
   }, []);
 
   useEffect(() => {
     if (!scrollRef.current) return;
     if (scrollTriggerKey !== undefined) {
       if (targetScrollTime) {
-        scrollToTime(new Date(targetScrollTime), scrollBehavior, 380);
+        const mode = hasInitialScrolledRef.current ? scrollBehavior : "auto";
+        if (scrollToTime(new Date(targetScrollTime), mode, 380)) {
+          hasInitialScrolledRef.current = true;
+        }
       }
-      hasInitialScrolledRef.current = true;
       return;
     }
 
     if (targetScrollTime) {
-      scrollToTime(new Date(targetScrollTime), hasInitialScrolledRef.current ? "smooth" : "auto", 900);
-      hasInitialScrolledRef.current = true;
+      const mode = hasInitialScrolledRef.current ? "smooth" : "auto";
+      if (scrollToTime(new Date(targetScrollTime), mode, 900)) {
+        hasInitialScrolledRef.current = true;
+      }
       return;
     }
 
     if (!hasInitialScrolledRef.current) {
-      scrollToTime(new Date(), "auto");
-      hasInitialScrolledRef.current = true;
+      if (scrollToTime(new Date(), "auto")) {
+        hasInitialScrolledRef.current = true;
+      }
     }
   }, [targetScrollTime, scrollBehavior, scrollTriggerKey, scrollToTime]);
 
@@ -976,7 +982,6 @@ export default function TimeGridCalendar({
     if (mode !== "move" && !editable) return;
 
     if (!editable) {
-      // Non-editable event: still let clean clicks open the read-only modal
       if (!pos.event._isDraft) {
         onEventClick(pos.event);
       }
@@ -1116,7 +1121,7 @@ export default function TimeGridCalendar({
     }
   };
 
-  // Live conflicts for floating preview ghost (especially helpful inside Task -> Add to Calendar)
+  // Live conflicts for floating preview ghost
   const activeGhostConflicts = useMemo(() => {
     if (!activeGesture || !activeGesture.hasMoved || activeGesture.overAllDay) return [];
     return getTimedOverlaps(activeGesture.previewStart, activeGesture.previewEnd, events, activeGesture.eventId);
@@ -1517,12 +1522,22 @@ export default function TimeGridCalendar({
                     const isShort = pos.heightPx < 40;
                     const showLocation = !isShort && Boolean(event.location) && pos.heightPx >= 58;
                     const showTimeLine = !isShort && pos.heightPx >= 38;
-                    const topHandleClass = isTiny ? "-top-[3px] h-[5px]" : isShort ? "top-0 h-[5px]" : "top-0 h-[7px]";
-                    const bottomHandleClass = isTiny
-                      ? "-bottom-[3px] h-[5px]"
+
+                    // Generous touch grab handles on draft cards and mobile devices while keeping card face draggable
+                    const topHandleClass = isTiny
+                      ? "-top-[4px] h-[6px] max-lg:-top-[6px] max-lg:h-[8px]"
                       : isShort
-                      ? "bottom-0 h-[6px]"
-                      : "bottom-0 h-[8px]";
+                      ? "top-0 h-[5px] max-lg:-top-[3px] max-lg:h-[10px]"
+                      : event._isDraft
+                      ? "top-0 h-[8px] max-lg:-top-[3px] max-lg:h-[14px]"
+                      : "top-0 h-[7px] max-lg:h-[11px]";
+                    const bottomHandleClass = isTiny
+                      ? "-bottom-[4px] h-[6px] max-lg:-bottom-[6px] max-lg:h-[8px]"
+                      : isShort
+                      ? "bottom-0 h-[6px] max-lg:-bottom-[3px] max-lg:h-[10px]"
+                      : event._isDraft
+                      ? "bottom-0 h-[9px] max-lg:-bottom-[3px] max-lg:h-[14px]"
+                      : "bottom-0 h-[8px] max-lg:h-[11px]";
 
                     const eventTimeLabel = formatTimeRange(new Date(event.start_time), new Date(event.end_time));
                     const titleTooltip = event.location
@@ -1569,7 +1584,11 @@ export default function TimeGridCalendar({
                             className={`absolute inset-x-1.5 z-30 cursor-ns-resize touch-none flex items-start justify-center group/handle ${topHandleClass}`}
                           >
                             <span
-                              className={`mt-[1px] w-6 h-[2.5px] rounded-full transition-opacity opacity-0 group-hover/ev:opacity-45 group-hover/handle:!opacity-90 ${palette.dot}`}
+                              className={`mt-[1px] w-7 h-[3px] rounded-full transition-opacity ${
+                                event._isDraft && !isTiny
+                                  ? "opacity-45 max-lg:opacity-70"
+                                  : "opacity-0 group-hover/ev:opacity-45"
+                              } group-hover/handle:!opacity-95 ${palette.dot}`}
                             />
                           </div>
                         )}
@@ -1620,8 +1639,10 @@ export default function TimeGridCalendar({
                             className={`absolute inset-x-1.5 z-30 cursor-ns-resize touch-none flex items-end justify-center group/handle ${bottomHandleClass}`}
                           >
                             <span
-                              className={`mb-[1px] w-6 h-[2.5px] rounded-full transition-opacity ${
-                                event._isDraft && !isTiny ? "opacity-55" : "opacity-0 group-hover/ev:opacity-50"
+                              className={`mb-[1px] w-7 h-[3px] rounded-full transition-opacity ${
+                                event._isDraft && !isTiny
+                                  ? "opacity-60 max-lg:opacity-85"
+                                  : "opacity-0 group-hover/ev:opacity-50"
                               } group-hover/handle:!opacity-95 ${palette.dot}`}
                             />
                           </div>
